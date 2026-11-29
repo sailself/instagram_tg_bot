@@ -22,9 +22,9 @@ pub async fn on_message(
     if !cfg.chat_allowed(msg.chat.id.0) {
         return Ok(());
     }
-    // The bot's own replies end with a `🔗 <post url>` footer. Forwarded into a
-    // chat (from anywhere), that footer would otherwise make the bot mirror
-    // its own mirror. `Me` is injected by teloxide's dispatcher at startup.
+    // The bot's own replies link to the original post. Forwarded into a chat,
+    // that link would otherwise make the bot mirror its own mirror. `Me` is
+    // injected by teloxide's dispatcher at startup.
     if is_from_self(&msg, me.id) {
         tracing::debug!(
             chat = msg.chat.id.0,
@@ -44,6 +44,7 @@ pub async fn on_message(
         .from
         .as_ref()
         .map(|u| u.username.clone().unwrap_or_else(|| u.id.0.to_string()));
+    let shared_by = sharer_label(&msg);
 
     for link in links {
         if !link_enabled(&cfg, &link) {
@@ -69,6 +70,7 @@ pub async fn on_message(
         let job = QueuedJob {
             chat_id: msg.chat.id,
             reply_to: msg.id,
+            shared_by: shared_by.clone(),
             platform: link.platform,
             target: link.target,
         };
@@ -92,6 +94,19 @@ pub async fn on_message(
         }
     }
     Ok(())
+}
+
+fn sharer_label(msg: &Message) -> String {
+    if let Some(chat) = &msg.sender_chat {
+        if let Some(username) = chat.username() {
+            return format!("@{username}");
+        }
+        return chat.title().unwrap_or("Someone").to_string();
+    }
+    msg.from.as_ref().map_or_else(
+        || "Someone".to_string(),
+        |user| user.mention().unwrap_or_else(|| user.full_name()),
+    )
 }
 
 /// True when this bot authored the message: it is a forward of one of the bot's
@@ -175,6 +190,28 @@ mod tests {
             r#"{{"type": "user", "date": 1724990000,
                  "sender_user": {{"id": {id}, "is_bot": {is_bot}, "first_name": "x"}}}}"#
         )
+    }
+
+    #[test]
+    fn footer_credits_the_member_who_forwarded_the_link() {
+        let mut msg = message(42, Some(&user_origin(99, false)));
+        assert_eq!(sharer_label(&msg), "Ann");
+
+        msg.from.as_mut().unwrap().username = Some("ann_42".into());
+        assert_eq!(sharer_label(&msg), "@ann_42");
+    }
+
+    #[test]
+    fn footer_credits_the_chat_for_messages_sent_on_its_behalf() {
+        let msg: Message = serde_json::from_str(r#"{
+            "message_id": 10,
+            "date": 1725000000,
+            "chat": {"id": -1001234567890, "title": "Group", "type": "supergroup"},
+            "from": {"id": 42, "is_bot": true, "first_name": "Group", "username": "GroupAnonymousBot"},
+            "sender_chat": {"id": -1001234567890, "title": "Group", "type": "supergroup"},
+            "text": "https://www.instagram.com/p/ABC123/"
+        }"#).unwrap();
+        assert_eq!(sharer_label(&msg), "Group");
     }
 
     #[test]

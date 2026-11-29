@@ -150,8 +150,8 @@ only (`threads_json` primary, `threads_embed` the `/embed`-HTML fallback).
   startup when cookies are set but gallery-dl can't run. Don't re-classify this
   as not-found — that is exactly the misleading "expired or private" reply this
   guards against.
-- **Never re-parse the bot's own messages.** Replies end with a `🔗 <link>`
-  footer; a member forwarding one into a chat would otherwise make the bot
+- **Never re-parse the bot's own messages.** Mirror replies link to the
+  original post. A member forwarding one into a chat could make the bot
   mirror its own mirror. `handler.rs::is_from_self` drops messages whose
   `forward_origin` sender (or sender) is the bot (`Me`, injected by teloxide's
   dispatcher). Only *this* bot is filtered — other bots' forwards are fair game.

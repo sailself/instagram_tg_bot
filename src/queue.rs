@@ -29,6 +29,7 @@ pub enum ContentKind {
 pub struct Job {
     pub chat_id: ChatId,
     pub reply_to: MessageId,
+    pub shared_by: String,
     pub platform: Platform,
     pub kind: ContentKind,
     /// Canonical post URL — fetched by the chain and shown in the caption.
@@ -48,6 +49,7 @@ logged-in session, and this bot runs without one.";
 pub struct QueuedJob {
     pub chat_id: ChatId,
     pub reply_to: MessageId,
+    pub shared_by: String,
     pub platform: Platform,
     pub target: LinkTarget,
 }
@@ -68,6 +70,7 @@ impl QueuedJob {
         Job {
             chat_id: self.chat_id,
             reply_to: self.reply_to,
+            shared_by: self.shared_by.clone(),
             platform: self.platform,
             kind: self.kind(),
             original_url: self.target.url().to_string(),
@@ -273,6 +276,7 @@ async fn resolve_job(
     Ok(Some(Job {
         chat_id: queued.chat_id,
         reply_to: queued.reply_to,
+        shared_by: queued.shared_by.clone(),
         platform: queued.platform,
         kind: queued.kind(),
         original_url,
@@ -397,6 +401,7 @@ mod tests {
         let queued = QueuedJob {
             chat_id: ChatId(1),
             reply_to: MessageId(2),
+            shared_by: "@ann".into(),
             platform: Platform::Threads,
             target: LinkTarget::ThreadsShare {
                 share_url: "https://www.threads.com/share/ALIAS/".into(),
@@ -486,6 +491,7 @@ mod story_tests {
         Job {
             chat_id: ChatId(1),
             reply_to: MessageId(2),
+            shared_by: "@ann".into(),
             platform,
             kind,
             original_url: "https://www.instagram.com/stories/u/123/".into(),
@@ -511,7 +517,7 @@ mod story_tests {
             media: (0..n)
                 .map(|i| Media::image(format!("https://scontent.cdninstagram.com/v/{i}.jpg")))
                 .collect(),
-            original_url: "x".into(),
+            original_url: "https://www.instagram.com/stories/u/123/".into(),
         }
     }
 
@@ -520,6 +526,7 @@ mod story_tests {
         let queued = QueuedJob {
             chat_id: ChatId(1),
             reply_to: MessageId(2),
+            shared_by: "@ann".into(),
             platform: Platform::Instagram,
             target: LinkTarget::Story {
                 canonical_url: "https://www.instagram.com/stories/u/123/".into(),
@@ -592,12 +599,15 @@ mod story_tests {
         let long = "word ".repeat(200);
         let mut post = post_with(25, Some(&long));
         assert_eq!(cap_story_media(&mut post, Some(10)), Some((10, 25)));
-        let captions = sender::compose_captions(&post, Platform::Instagram, 1);
+        let job = job(Platform::Instagram, ContentKind::Story);
+        let captions = sender::compose_captions(&post, &job).unwrap();
         assert_eq!(captions.len(), 1);
         assert!(
-            captions[0].contains("Showing the first 10 of 25 items."),
-            "note was truncated away: {:?}",
             captions[0]
+                .text
+                .contains("Showing the first 10 of 25 items."),
+            "note was truncated away: {:?}",
+            captions[0].text
         );
     }
 

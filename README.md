@@ -28,10 +28,10 @@ clean canonical `/@user/post/<code>` permalink inside the single worker before
 extraction. The alias and canonical post are both deduplicated after a
 successful delivery.
 
-The bot's replies end with a `🔗 <link>` footer. A message the bot itself
-authored — typically one of its replies **forwarded** from another chat — is
-ignored, so the bot never mirrors its own mirror. (Only *this* bot is filtered;
-forwards from other users and bots are processed normally.)
+Mirrored posts end with `@username shared this`, with “this” opening the
+original post. The footer uses the sender's display name if they have no
+Telegram username. The bot ignores its own messages, including replies
+**forwarded** from another chat. It processes forwards from other users and bots.
 
 **Instagram chain** (first backend that returns media wins):
 

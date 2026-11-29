@@ -23,14 +23,45 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use teloxide::prelude::*;
 use teloxide::types::{
-    ChatAction, ChatId, InputFile, InputMedia, InputMediaPhoto, InputMediaVideo, LinkPreviewOptions,
-    ReplyParameters,
+    ChatAction, ChatId, InputFile, InputMedia, InputMediaPhoto, InputMediaVideo,
+    LinkPreviewOptions, MessageEntity, ReplyParameters,
 };
 use url::Url;
 
 const CAPTION_LIMIT: usize = 1024; // UTF-16 code units
 const TEXT_LIMIT: usize = 4096; // UTF-16 code units
 const MAX_ALBUM: usize = 10; // Telegram media-group max
+const LINK_LABEL: &str = "this";
+
+#[derive(Default)]
+pub(crate) struct ReplyText {
+    pub(crate) text: String,
+    footer_url: Option<Url>,
+}
+
+impl ReplyText {
+    fn link_entity(&self) -> Option<MessageEntity> {
+        let url = self.footer_url.as_ref()?;
+        let offset = utf16_len(self.text.strip_suffix(LINK_LABEL)?);
+        Some(MessageEntity::text_link(
+            url.clone(),
+            offset,
+            utf16_len(LINK_LABEL),
+        ))
+    }
+
+    fn with_notice(&self, notice: &str) -> Self {
+        let text = if self.text.is_empty() {
+            notice.to_string()
+        } else {
+            format!("{notice}\n\n{}", self.text)
+        };
+        Self {
+            text,
+            footer_url: self.footer_url.clone(),
+        }
+    }
+}
 
 fn rp(job: &Job) -> ReplyParameters {
     ReplyParameters::new(job.reply_to)
@@ -47,10 +78,10 @@ pub async fn deliver(
     let n = post.media.len();
     tracing::debug!(media = n, "delivering");
 
-    // Text-only post (Threads is text-first): no media — deliver the caption +
-    // author + link as text, never a media call (PLAN §4.8 / Threads design).
     if n == 0 {
-        send_text_post(bot, job, &post).await?;
+        for part in compose_reply(&post, job.platform, &job.shared_by, TEXT_LIMIT, usize::MAX)? {
+            reply_text(bot, job, &part.text, part.link_entity()).await?;
+        }
         tracing::debug!(
             media = 0,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -61,26 +92,9 @@ pub async fn deliver(
 
     // One caption per album chunk: long text continues across the chunks'
     // captions instead of being dropped after the first message.
-    let captions = compose_captions(&post, job.platform, n.div_ceil(MAX_ALBUM));
-    if n == 1 {
-        let caption = captions.first().map(String::as_str).unwrap_or("");
-        send_one(bot, http, cfg, job, &post.media[0], caption).await?;
-    } else {
-        send_album(bot, http, cfg, job, &post.media, &captions).await?;
-    }
+    let captions = compose_captions(&post, job)?;
+    send_album(bot, http, cfg, job, &post.media, &captions).await?;
     tracing::debug!(media = n, elapsed_ms = started.elapsed().as_millis() as u64, "delivered");
-    Ok(())
-}
-
-/// Deliver a media-less post (Threads text / poll / link-card) as text: header
-/// (`🧵 @author`) + caption + link, split into ≤4096-UTF-16 chunks. The chain
-/// only yields a text-only Post when the caption is non-blank, so this never
-/// sends an empty message.
-async fn send_text_post(bot: &TgBot, job: &Job, post: &Post) -> anyhow::Result<()> {
-    let full = compose_full_text(post, job.platform);
-    for chunk in split_flow(&full, TEXT_LIMIT) {
-        reply_text(bot, job, &chunk).await?;
-    }
     Ok(())
 }
 
@@ -90,7 +104,7 @@ async fn send_one(
     cfg: &Config,
     job: &Job,
     m: &Media,
-    caption: &str,
+    caption: &ReplyText,
 ) -> anyhow::Result<()> {
     // 1) Opportunistic URL send (zero disk).
     match send_with_retry(|| try_single_url(bot, job, m, caption)).await {
@@ -112,28 +126,41 @@ async fn send_one(
         // 3) Too big / failed → link + note.
         Err(DownloadError::TooBig) => {
             let mb = cfg.max_upload_bytes / (1024 * 1024);
-            reply_text(bot, job, &format!("⚠️ Media is larger than {mb} MB — can't mirror it here.\n\n{caption}")).await
+            reply_media_notice(
+                bot,
+                job,
+                caption,
+                &format!("⚠️ Media is larger than {mb} MB — can't mirror it here."),
+            )
+            .await
         }
         Err(DownloadError::Failed(e)) => {
             tracing::warn!(error = %e, "download failed");
-            reply_text(bot, job, &format!("⚠️ Couldn't fetch the media.\n\n{caption}")).await
+            reply_media_notice(bot, job, caption, "⚠️ Couldn't fetch the media.").await
         }
     }
 }
 
 /// Send a single photo/video by its CDN URL (Telegram fetches it server-side).
-async fn try_single_url(bot: &TgBot, job: &Job, m: &Media, caption: &str) -> anyhow::Result<()> {
+async fn try_single_url(
+    bot: &TgBot,
+    job: &Job,
+    m: &Media,
+    caption: &ReplyText,
+) -> anyhow::Result<()> {
     let u = Url::parse(&m.url)?;
     match m.kind {
         MediaKind::Image => {
             bot.send_photo(job.chat_id, InputFile::url(u))
-                .caption(caption)
+                .caption(caption.text.as_str())
+                .caption_entities(caption.link_entity())
                 .reply_parameters(rp(job))
                 .await?;
         }
         MediaKind::Video => {
             bot.send_video(job.chat_id, InputFile::url(u))
-                .caption(caption)
+                .caption(caption.text.as_str())
+                .caption_entities(caption.link_entity())
                 .reply_parameters(rp(job))
                 .await?;
         }
@@ -147,19 +174,21 @@ async fn upload_local(
     job: &Job,
     kind: MediaKind,
     path: &Path,
-    caption: &str,
+    caption: &ReplyText,
 ) -> anyhow::Result<()> {
     let file = InputFile::file(path);
     match kind {
         MediaKind::Image => {
             bot.send_photo(job.chat_id, file)
-                .caption(caption)
+                .caption(caption.text.as_str())
+                .caption_entities(caption.link_entity())
                 .reply_parameters(rp(job))
                 .await?;
         }
         MediaKind::Video => {
             bot.send_video(job.chat_id, file)
-                .caption(caption)
+                .caption(caption.text.as_str())
+                .caption_entities(caption.link_entity())
                 .reply_parameters(rp(job))
                 .await?;
         }
@@ -176,10 +205,11 @@ async fn send_album(
     cfg: &Config,
     job: &Job,
     media: &[Media],
-    captions: &[String],
+    captions: &[ReplyText],
 ) -> anyhow::Result<()> {
+    let empty_caption = ReplyText::default();
     for (i, chunk) in media.chunks(MAX_ALBUM).enumerate() {
-        let cap = captions.get(i).map(String::as_str).unwrap_or("");
+        let cap = captions.get(i).unwrap_or(&empty_caption);
         send_chunk(bot, http, cfg, job, chunk, cap).await?;
     }
     Ok(())
@@ -191,7 +221,7 @@ async fn send_chunk(
     cfg: &Config,
     job: &Job,
     items: &[Media],
-    caption: &str,
+    caption: &ReplyText,
 ) -> anyhow::Result<()> {
     // A media group needs 2–10 items; a lone item must go via send_photo/video.
     if items.len() == 1 {
@@ -223,7 +253,7 @@ async fn send_chunk(
     }
 
     match locals.len() {
-        0 => reply_text(bot, job, &format!("⚠️ Couldn't fetch the media.\n\n{caption}")).await,
+        0 => reply_media_notice(bot, job, caption, "⚠️ Couldn't fetch the media.").await,
         // Exactly one survivor can't form a group — send it as a single.
         1 => send_with_retry(|| upload_local(bot, job, locals[0].0, &locals[0].1, caption)).await,
         _ => send_with_retry(|| try_album_files(bot, job, &locals, caption)).await,
@@ -278,7 +308,7 @@ async fn try_album_urls(
     bot: &TgBot,
     job: &Job,
     items: &[Media],
-    caption: &str,
+    caption: &ReplyText,
 ) -> anyhow::Result<()> {
     let mut group: Vec<InputMedia> = Vec::with_capacity(items.len());
     for (i, m) in items.iter().enumerate() {
@@ -295,7 +325,7 @@ async fn try_album_files(
     bot: &TgBot,
     job: &Job,
     locals: &[(MediaKind, PathBuf)],
-    caption: &str,
+    caption: &ReplyText,
 ) -> anyhow::Result<()> {
     let mut group: Vec<InputMedia> = Vec::with_capacity(locals.len());
     for (i, (kind, path)) in locals.iter().enumerate() {
@@ -308,28 +338,44 @@ async fn try_album_files(
     Ok(())
 }
 
-fn build_input_media(kind: MediaKind, file: InputFile, caption: Option<&str>) -> InputMedia {
+fn build_input_media(kind: MediaKind, file: InputFile, caption: Option<&ReplyText>) -> InputMedia {
     match kind {
         MediaKind::Image => {
             let mut p = InputMediaPhoto::new(file);
             if let Some(c) = caption {
-                p = p.caption(c);
+                p = p.caption(c.text.as_str()).caption_entities(c.link_entity());
             }
             InputMedia::Photo(p)
         }
         MediaKind::Video => {
             let mut v = InputMediaVideo::new(file);
             if let Some(c) = caption {
-                v = v.caption(c);
+                v = v.caption(c.text.as_str()).caption_entities(c.link_entity());
             }
             InputMedia::Video(v)
         }
     }
 }
 
-pub async fn reply_text(bot: &TgBot, job: &Job, text: &str) -> anyhow::Result<()> {
+async fn reply_media_notice(
+    bot: &TgBot,
+    job: &Job,
+    caption: &ReplyText,
+    notice: &str,
+) -> anyhow::Result<()> {
+    let reply = caption.with_notice(notice);
+    reply_text(bot, job, &reply.text, reply.link_entity()).await
+}
+
+async fn reply_text(
+    bot: &TgBot,
+    job: &Job,
+    text: &str,
+    link_entity: Option<MessageEntity>,
+) -> anyhow::Result<()> {
     // Suppress Telegram's own unfurl of the echoed IG link (PLAN §5).
     bot.send_message(job.chat_id, text)
+        .entities(link_entity)
         .link_preview_options(LinkPreviewOptions {
             is_disabled: true,
             url: None,
@@ -343,7 +389,7 @@ pub async fn reply_text(bot: &TgBot, job: &Job, text: &str) -> anyhow::Result<()
 }
 
 pub async fn reply_failure(bot: &TgBot, job: &Job, text: &str) -> anyhow::Result<()> {
-    reply_text(bot, job, text).await
+    reply_text(bot, job, text, None).await
 }
 
 /// A periodic background task that is **aborted when this guard is dropped**.
@@ -387,36 +433,45 @@ pub fn typing_indicator(bot: &TgBot, chat_id: ChatId) -> Keepalive {
     })
 }
 
-/// Build the media captions, one per album chunk, each ≤1024 UTF-16 units.
-/// The composed text (`<emoji> @author` + caption + `🔗 url`) flows across the
-/// chunk captions in order — split on word boundaries with `…` continuation
-/// markers ([`split_flow`]) — so a long caption continues on the next media
-/// group instead of being dropped. The footer rides at the end of the text
-/// (its own trailing caption if it doesn't fit). Only when the text outgrows
-/// all `max_msgs` captions is the tail dropped — last caption ends with an
-/// ellipsis + the 🔗 footer, and no follow-up message is ever sent (PLAN §5).
-///
-/// A short caption yields fewer entries than `max_msgs`; the caller leaves the
-/// remaining chunks uncaptioned.
-pub(crate) fn compose_captions(post: &Post, platform: Platform, max_msgs: usize) -> Vec<String> {
+pub(crate) fn compose_captions(post: &Post, job: &Job) -> Result<Vec<ReplyText>, url::ParseError> {
+    compose_reply(
+        post,
+        job.platform,
+        &job.shared_by,
+        CAPTION_LIMIT,
+        post.media.len().div_ceil(MAX_ALBUM),
+    )
+}
+
+/// Flow the author and post text across media captions or text messages. Keep
+/// the linked footer together, even if that takes a separate piece. When the
+/// album runs out of chunks, trim the last caption to leave room for the footer.
+fn compose_reply(
+    post: &Post,
+    platform: Platform,
+    shared_by: &str,
+    limit: usize,
+    max_msgs: usize,
+) -> Result<Vec<ReplyText>, url::ParseError> {
+    let footer_url = Url::parse(&post.original_url)?;
     let header = post
         .author
         .as_ref()
         .map(|a| format!("{} @{a}\n\n", platform.emoji()))
         .unwrap_or_default();
-    let body = post.caption.as_deref().unwrap_or("").trim().to_string();
-    let footer = format!("\n\n🔗 {}", post.original_url);
+    let body = post.caption.as_deref().unwrap_or("").trim();
+    let footer = format!("{shared_by} shared {LINK_LABEL}");
+    let footer_len = utf16_len(&footer);
 
-    if body.is_empty() {
-        return vec![format!("{header}🔗 {}", post.original_url).trim().to_string()];
-    }
-
-    let mut pieces = split_flow(&format!("{header}{body}"), CAPTION_LIMIT);
+    let mut pieces = split_flow(&format!("{header}{body}"), limit);
     if let Some(last) = pieces.last_mut() {
-        if utf16_len(last) + utf16_len(&footer) <= CAPTION_LIMIT {
+        if last.is_empty() {
+            last.push_str(&footer);
+        } else if utf16_len(last) + 2 + footer_len <= limit {
+            last.push_str("\n\n");
             last.push_str(&footer);
         } else {
-            pieces.push(footer.trim_start().to_string());
+            pieces.push(footer.clone());
         }
     }
 
@@ -426,27 +481,23 @@ pub(crate) fn compose_captions(post: &Post, platform: Platform, max_msgs: usize)
         if let Some(last) = pieces.last_mut() {
             // The kept piece ends with a flow marker — strip it, re-cut on a
             // word boundary with room for the marker + footer, re-mark.
-            let kept = last.strip_suffix(FLOW_MARK).unwrap_or(last).to_string();
-            let budget =
-                CAPTION_LIMIT.saturating_sub(utf16_len(FLOW_MARK) + utf16_len(&footer));
-            let cut = word_boundary_cut(&kept, budget);
-            *last = format!("{}{FLOW_MARK}{footer}", kept[..cut].trim_end());
+            let kept = last.strip_suffix(FLOW_MARK).unwrap_or(last);
+            let budget = limit.saturating_sub(utf16_len(FLOW_MARK) + 2 + footer_len);
+            let cut = word_boundary_cut(kept, budget);
+            *last = format!("{}{FLOW_MARK}\n\n{footer}", kept[..cut].trim_end());
         }
     }
-    pieces
-}
-
-/// The full text for a media-less post: `<emoji> @author` + caption + `🔗 url`,
-/// untruncated — the caller splits it into ≤4096-UTF-16 chunks.
-fn compose_full_text(post: &Post, platform: Platform) -> String {
-    let header = post
-        .author
-        .as_ref()
-        .map(|a| format!("{} @{a}\n\n", platform.emoji()))
-        .unwrap_or_default();
-    let body = post.caption.as_deref().unwrap_or("").trim();
-    let footer = format!("\n\n🔗 {}", post.original_url);
-    format!("{header}{body}{footer}")
+    let mut replies: Vec<_> = pieces
+        .into_iter()
+        .map(|text| ReplyText {
+            text,
+            footer_url: None,
+        })
+        .collect();
+    if let Some(last) = replies.last_mut() {
+        last.footer_url = Some(footer_url);
+    }
+    Ok(replies)
 }
 
 /// Length in UTF-16 code units (how Telegram counts).
@@ -518,6 +569,10 @@ fn word_boundary_cut(s: &str, budget: usize) -> usize {
 mod tests {
     use super::*;
     use crate::extract::Media;
+    use teloxide::types::MessageEntityKind;
+
+    const SHARER: &str = "@ann";
+    const FOOTER: &str = "@ann shared this";
 
     fn post_with(author: Option<&str>, caption: Option<&str>) -> Post {
         Post {
@@ -528,39 +583,60 @@ mod tests {
         }
     }
 
+    fn captions(post: &Post, chunks: usize) -> Vec<ReplyText> {
+        compose_reply(post, Platform::Instagram, SHARER, CAPTION_LIMIT, chunks).unwrap()
+    }
+
+    fn assert_footer_link(reply: &ReplyText, expected_url: &str) {
+        let link = reply.link_entity().expect("footer link");
+        let encoded: Vec<_> = reply.text.encode_utf16().collect();
+        assert_eq!(link.offset + link.length, encoded.len());
+        assert_eq!(
+            String::from_utf16(&encoded[link.offset..]).unwrap(),
+            "this"
+        );
+        assert!(
+            matches!(link.kind, MessageEntityKind::TextLink { url } if url.as_str() == expected_url)
+        );
+    }
+
     #[test]
     fn short_caption_fits_inline() {
-        let caps = compose_captions(
-            &post_with(Some("nasa"), Some("hello world")),
-            Platform::Instagram,
-            1,
-        );
+        let post = post_with(Some("nasa"), Some("hello 🧪 <world> & friends"));
+        let caps = captions(&post, 1);
         assert_eq!(caps.len(), 1);
-        assert!(caps[0].contains("@nasa"));
-        assert!(caps[0].contains("hello world"));
-        assert!(caps[0].contains("🔗"));
+        assert!(caps[0].text.contains("@nasa\n\nhello 🧪 <world> & friends"));
+        assert!(caps[0].text.ends_with(FOOTER));
+        assert!(!caps[0].text.contains(&post.original_url));
+        assert_footer_link(&caps[0], &post.original_url);
+        assert_footer_link(
+            &caps[0].with_notice("⚠️ Couldn't fetch the media."),
+            &post.original_url,
+        );
     }
 
     #[test]
     fn long_caption_truncates_and_drops_tail_on_single_chunk() {
         let long = "x".repeat(2000);
-        let caps = compose_captions(&post_with(Some("u"), Some(&long)), Platform::Instagram, 1);
+        let caps = captions(&post_with(Some("u"), Some(&long)), 1);
         assert_eq!(caps.len(), 1);
-        let cap = &caps[0];
+        let cap = &caps[0].text;
         assert!(utf16_len(cap) <= CAPTION_LIMIT);
         assert!(cap.contains('…'));
         assert!(cap.contains("xxxx"), "some caption text retained on media");
-        assert!(cap.contains("🔗"), "link footer survives truncation");
+        assert!(cap.ends_with(FOOTER), "link footer survives truncation");
     }
 
     #[test]
     fn emoji_caption_respects_utf16_budget() {
         // 600 cameras = 1200 UTF-16 units (>1024) though only 600 chars.
         let body = "📷".repeat(600);
-        let caps = compose_captions(&post_with(None, Some(&body)), Platform::Instagram, 1);
+        let post = post_with(None, Some(&body));
+        let caps = captions(&post, 1);
         assert_eq!(caps.len(), 1);
-        assert!(utf16_len(&caps[0]) <= CAPTION_LIMIT);
-        assert!(caps[0].contains('…'));
+        assert!(utf16_len(&caps[0].text) <= CAPTION_LIMIT);
+        assert!(caps[0].text.contains('…'));
+        assert_footer_link(&caps[0], &post.original_url);
     }
 
     #[test]
@@ -570,18 +646,26 @@ mod tests {
         // `…` continuation markers on both sides of the seam.
         let words: Vec<String> = (0..250).map(|i| format!("wd{i}")).collect();
         let body = words.join(" ");
-        let caps = compose_captions(&post_with(None, Some(&body)), Platform::Instagram, 2);
+        let post = post_with(None, Some(&body));
+        let caps = captions(&post, 2);
         assert_eq!(caps.len(), 2);
-        assert!(caps.iter().all(|c| utf16_len(c) <= CAPTION_LIMIT));
-        assert!(caps[0].ends_with('…'), "first caption marks the continuation");
-        assert!(caps[1].starts_with('…'), "second caption marks the continuation");
-        assert!(caps[1].ends_with("🔗 https://www.instagram.com/p/SC/"), "footer last");
-        assert!(!caps[0].contains("🔗"), "footer only once");
+        assert!(caps.iter().all(|c| utf16_len(&c.text) <= CAPTION_LIMIT));
+        assert!(
+            caps[0].text.ends_with('…'),
+            "first caption marks the continuation"
+        );
+        assert!(
+            caps[1].text.starts_with('…'),
+            "second caption marks the continuation"
+        );
+        assert!(caps[0].link_entity().is_none(), "footer only once");
+        assert_footer_link(&caps[1], &post.original_url);
         // Every word survives whole — nothing cut in half at the seam.
         let last = caps[1]
-            .strip_suffix("\n\n🔗 https://www.instagram.com/p/SC/")
+            .text
+            .strip_suffix(&format!("\n\n{FOOTER}"))
             .expect("footer present");
-        let got: Vec<&str> = [caps[0].as_str(), last]
+        let got: Vec<&str> = [caps[0].text.as_str(), last]
             .iter()
             .flat_map(|p| p.trim_matches('…').split_whitespace())
             .collect();
@@ -592,21 +676,21 @@ mod tests {
     fn caption_tail_still_dropped_when_chunks_exhausted() {
         // Text outgrows even two chunk captions → last one ends … + footer.
         let long = "x".repeat(5000);
-        let caps = compose_captions(&post_with(None, Some(&long)), Platform::Instagram, 2);
+        let caps = captions(&post_with(None, Some(&long)), 2);
         assert_eq!(caps.len(), 2);
-        assert!(caps.iter().all(|c| utf16_len(c) <= CAPTION_LIMIT));
-        assert!(caps[1].contains('…'));
-        assert!(caps[1].ends_with("🔗 https://www.instagram.com/p/SC/"));
-        let xs: usize = caps.iter().map(|c| c.matches('x').count()).sum();
+        assert!(caps.iter().all(|c| utf16_len(&c.text) <= CAPTION_LIMIT));
+        assert!(caps[1].text.contains('…'));
+        assert!(caps[1].text.ends_with(FOOTER));
+        let xs: usize = caps.iter().map(|c| c.text.matches('x').count()).sum();
         assert!(xs < 5000, "tail dropped");
         assert!(xs > 1500, "both captions carry text");
     }
 
     #[test]
     fn short_caption_on_multi_chunk_album_stays_on_first() {
-        let caps = compose_captions(&post_with(Some("u"), Some("tiny")), Platform::Instagram, 3);
+        let caps = captions(&post_with(Some("u"), Some("tiny")), 3);
         assert_eq!(caps.len(), 1, "later chunks go uncaptioned");
-        assert!(caps[0].contains("tiny"));
+        assert!(caps[0].text.contains("tiny"));
     }
 
     #[test]
@@ -614,12 +698,12 @@ mod tests {
         // An unbroken 2046-unit run packs two captions to the brim (1023 + a
         // marker, then a marker + 1023) → the footer rides alone on chunk 3.
         let long = "x".repeat(2046);
-        let caps = compose_captions(&post_with(None, Some(&long)), Platform::Instagram, 3);
+        let caps = captions(&post_with(None, Some(&long)), 3);
         assert_eq!(caps.len(), 3);
-        assert!(caps.iter().all(|c| utf16_len(c) <= CAPTION_LIMIT));
-        let xs: usize = caps.iter().map(|c| c.matches('x').count()).sum();
+        assert!(caps.iter().all(|c| utf16_len(&c.text) <= CAPTION_LIMIT));
+        let xs: usize = caps.iter().map(|c| c.text.matches('x').count()).sum();
         assert_eq!(xs, 2046, "no text dropped");
-        assert_eq!(caps[2], "🔗 https://www.instagram.com/p/SC/");
+        assert_eq!(caps[2].text, FOOTER);
     }
 
     #[test]
@@ -650,10 +734,26 @@ mod tests {
             media: vec![],
             original_url: "https://www.threads.com/@zuck/post/ABC".into(),
         };
-        let text = compose_full_text(&post, Platform::Threads);
-        assert!(text.contains("🧵 @zuck"), "text={text}");
-        assert!(text.contains("just thinking out loud"));
-        assert!(text.contains("🔗 https://www.threads.com/@zuck/post/ABC"));
+        let replies =
+            compose_reply(&post, Platform::Threads, "Ann 🧪", TEXT_LIMIT, usize::MAX).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0].text,
+            "🧵 @zuck\n\njust thinking out loud\n\nAnn 🧪 shared this"
+        );
+        assert_footer_link(&replies[0], &post.original_url);
+    }
+
+    #[test]
+    fn text_only_footer_stays_together_at_message_limit() {
+        let post = post_with(None, Some(&"🧪".repeat(TEXT_LIMIT / 2)));
+        let replies =
+            compose_reply(&post, Platform::Threads, SHARER, TEXT_LIMIT, usize::MAX).unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(utf16_len(&replies[0].text), TEXT_LIMIT);
+        assert!(replies[0].link_entity().is_none());
+        assert_eq!(replies[1].text, FOOTER);
+        assert_footer_link(&replies[1], &post.original_url);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Extraction backends and the pluggable fallback chain (PLAN §3.3 / §3.4).
 
-use crate::config::Config;
+use crate::{config::Config, urls::profile_username};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -53,10 +53,60 @@ impl Media {
 /// Normalized result of any extractor backend.
 #[derive(Debug, Clone)]
 pub struct Post {
-    pub author: Option<String>,
+    pub author: Author,
     pub caption: Option<String>,
     pub media: Vec<Media>,
     pub original_url: String,
+}
+
+/// Public profile metadata supplied by an extractor.
+#[derive(Debug, Default, Clone)]
+pub struct Author {
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+}
+
+impl Author {
+    pub(super) fn from_profile(profile: &Value) -> Self {
+        let field = |key| {
+            profile
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        Self {
+            username: field("username")
+                .and_then(profile_username)
+                .map(str::to_owned),
+            display_name: field("full_name").map(str::to_owned),
+        }
+    }
+
+    pub(super) fn from_instagram_title(title: &str) -> Self {
+        let title = title.split(" on Instagram").next().unwrap_or(title);
+        let title = title.split(" • ").next().unwrap_or(title).trim();
+        let suffix = title
+            .strip_suffix(')')
+            .and_then(|title| title.rsplit_once(" (@"))
+            .and_then(|(name, handle)| Some((name.trim(), profile_username(handle)?)));
+        if let Some((name, username)) = suffix {
+            return Self {
+                username: Some(username.to_owned()),
+                display_name: (!name.is_empty()).then(|| name.to_owned()),
+            };
+        }
+        if let Some(username) = title.strip_prefix('@').and_then(profile_username) {
+            return Self {
+                username: Some(username.to_owned()),
+                display_name: None,
+            };
+        }
+        Self {
+            username: None,
+            display_name: (!title.is_empty()).then(|| title.to_owned()),
+        }
+    }
 }
 
 /// Minimum attachment counts observed in an earlier extraction attempt.
@@ -583,7 +633,7 @@ mod tests {
         async fn extract(&self, _u: &str, _s: &str) -> Result<Post, ExtractError> {
             match &self.0 {
                 Ok(n) => Ok(Post {
-                    author: None,
+                    author: Author::default(),
                     caption: None,
                     media: (0..*n)
                         .map(|_| Media::image("https://scontent.cdninstagram.com/v/a.jpg"))
@@ -664,7 +714,10 @@ mod tests {
         }
         async fn extract(&self, _u: &str, _s: &str) -> Result<Post, ExtractError> {
             Ok(Post {
-                author: Some("u".into()),
+                author: Author {
+                    username: Some("u".into()),
+                    display_name: None,
+                },
                 caption: self.0.map(str::to_string),
                 media: vec![],
                 original_url: String::new(),
@@ -822,7 +875,7 @@ mod completeness_tests {
         async fn extract(&self, _: &str, _: &str) -> Result<Post, ExtractError> {
             match &self.0 {
                 Ok(media) => Ok(Post {
-                    author: None,
+                    author: Author::default(),
                     caption: Some("caption".into()),
                     media: media.clone(),
                     original_url: "u".into(),

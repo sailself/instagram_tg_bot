@@ -7,8 +7,8 @@
 //! OG) and retries intermittent transient responses.
 
 use super::{
-    collect_meta_media, dedup_media, is_meta_cdn, map_status, normalize_cdn_url, ExtractError,
-    Extractor, Media, Post,
+    collect_meta_media, dedup_media, is_meta_cdn, map_status, normalize_cdn_url, Author,
+    ExtractError, Extractor, Media, Post,
 };
 use async_trait::async_trait;
 use scraper::{Html, Selector};
@@ -91,7 +91,7 @@ impl Extractor for EmbedScraper {
 
 /// Try the three response shapes in order; first one with media wins.
 fn parse_post(html: &str, shortcode: &str, original_url: &str) -> Option<Post> {
-    let build = |author: Option<String>, caption: Option<String>, media: Vec<Media>| Post {
+    let build = |author: Author, caption: Option<String>, media: Vec<Media>| Post {
         author,
         caption,
         media: dedup_media(media),
@@ -116,11 +116,16 @@ fn parse_post(html: &str, shortcode: &str, original_url: &str) -> Option<Post> {
     let doc = Html::parse_document(html);
 
     // Shape 2: rendered <img>/<video> in the captioned HTML.
-    let (a2, c2, m2) = parse_html_shape(&doc);
+    let (mut author, c2, m2) = parse_html_shape(&doc);
     if !m2.is_empty() {
         // Enrich missing caption/author from OG tags.
-        let (a3, c3, _) = parse_og_shape(&doc);
-        return Some(build(a2.or(a3), c2.or(c3), m2));
+        let (og_author, c3, _) = parse_og_shape(&doc);
+        if author.username.is_none() {
+            author = og_author;
+        } else if og_author.username.is_none() || author.username == og_author.username {
+            author.display_name = og_author.display_name;
+        }
+        return Some(build(author, c2.or(c3), m2));
     }
 
     // Shape 3: Open Graph tags (last resort within the embed).
@@ -142,7 +147,7 @@ fn parse_post(html: &str, shortcode: &str, original_url: &str) -> Option<Post> {
 fn parse_polaris_json(
     html: &str,
     shortcode: &str,
-) -> Option<(Option<String>, Option<String>, Vec<Media>)> {
+) -> Option<(Author, Option<String>, Vec<Media>)> {
     let doc = Html::parse_document(html);
     let sel = Selector::parse(r#"script[type="application/json"]"#).ok()?;
     for script in doc.select(&sel) {
@@ -162,11 +167,12 @@ fn parse_polaris_json(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let author = node
-            .pointer("/user/username")
-            .or_else(|| node.pointer("/owner/username"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let profile = node
+            .get("user")
+            .filter(|user| user.get("username").and_then(Value::as_str).is_some())
+            .or_else(|| node.get("owner"))
+            .unwrap_or(&node["user"]);
+        let author = Author::from_profile(profile);
         return Some((author, caption, media));
     }
     None
@@ -193,15 +199,12 @@ fn find_post_node<'a>(v: &'a Value, shortcode: &str) -> Option<&'a Value> {
 }
 
 /// Extract `__additionalDataLoaded('extra', { … })` and read `shortcode_media`.
-fn parse_json_shape(html: &str) -> Option<(Option<String>, Option<String>, Vec<Media>)> {
+fn parse_json_shape(html: &str) -> Option<(Author, Option<String>, Vec<Media>)> {
     let raw = json_object_after(html, "__additionalDataLoaded(")?;
     let value: Value = serde_json::from_str(raw).ok()?;
     let node = find_shortcode_media(&value)?;
 
-    let author = node
-        .pointer("/owner/username")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let author = Author::from_profile(&node["owner"]);
     let caption = node
         .pointer("/edge_media_to_caption/edges/0/node/text")
         .and_then(Value::as_str)
@@ -293,7 +296,7 @@ fn push_single(node: &Value, out: &mut Vec<Media>) {
     }
 }
 
-fn parse_html_shape(doc: &Html) -> (Option<String>, Option<String>, Vec<Media>) {
+fn parse_html_shape(doc: &Html) -> (Author, Option<String>, Vec<Media>) {
     let mut media = Vec::new();
     for src in all_attrs(doc, "img.EmbeddedMediaImage, .EmbeddedMediaImage img, img[referrerpolicy]", "src") {
         if is_meta_cdn(&src) {
@@ -305,12 +308,15 @@ fn parse_html_shape(doc: &Html) -> (Option<String>, Option<String>, Vec<Media>) 
             media.push(Media::video(normalize_cdn_url(&src)));
         }
     }
-    let author = first_text(doc, ".UsernameText, .Username, .EmbedUsername");
+    let author = Author {
+        username: first_text(doc, ".UsernameText, .Username, .EmbedUsername"),
+        display_name: None,
+    };
     let caption = first_text(doc, ".Caption, .EmbedCaption");
     (author, caption, media)
 }
 
-fn parse_og_shape(doc: &Html) -> (Option<String>, Option<String>, Vec<Media>) {
+fn parse_og_shape(doc: &Html) -> (Author, Option<String>, Vec<Media>) {
     let mut media = Vec::new();
     let video = first_attr(doc, r#"meta[property="og:video"], meta[property="og:video:secure_url"]"#, "content");
     if let Some(v) = video.filter(|v| is_meta_cdn(v)) {
@@ -322,16 +328,9 @@ fn parse_og_shape(doc: &Html) -> (Option<String>, Option<String>, Vec<Media>) {
             }
         }
     }
-    let author = first_attr(doc, r#"meta[property="og:title"]"#, "content").map(|t| {
-        t.split(" on Instagram")
-            .next()
-            .unwrap_or(&t)
-            .split(" • ")
-            .next()
-            .unwrap_or(&t)
-            .trim()
-            .to_string()
-    });
+    let author = first_attr(doc, r#"meta[property="og:title"]"#, "content")
+        .map(|title| Author::from_instagram_title(&title))
+        .unwrap_or_default();
     let caption = first_attr(doc, r#"meta[property="og:description"]"#, "content");
     (author, caption, media)
 }
@@ -382,9 +381,10 @@ mod tests {
 
     #[test]
     fn json_shape_single_image_decodes_escapes() {
-        let html = r#"<script>window.__additionalDataLoaded('extra', {"shortcode_media":{"owner":{"username":"nasa"},"is_video":false,"display_url":"https://scontent.cdninstagram.com/v/t51/img.jpg?nc=1&oe=ABC","edge_media_to_caption":{"edges":[{"node":{"text":"Hello rocket world"}}]}}});</script>"#;
+        let html = r#"<script>window.__additionalDataLoaded('extra', {"shortcode_media":{"owner":{"username":"nasa","full_name":"NASA"},"is_video":false,"display_url":"https://scontent.cdninstagram.com/v/t51/img.jpg?nc=1&oe=ABC","edge_media_to_caption":{"edges":[{"node":{"text":"Hello rocket world"}}]}}});</script>"#;
         let post = parse_post(html, "SC", "https://www.instagram.com/p/SC/").unwrap();
-        assert_eq!(post.author.as_deref(), Some("nasa"));
+        assert_eq!(post.author.username.as_deref(), Some("nasa"));
+        assert_eq!(post.author.display_name.as_deref(), Some("NASA"));
         assert_eq!(post.caption.as_deref(), Some("Hello rocket world"));
         assert_eq!(post.media.len(), 1);
         assert_eq!(post.media[0].kind, MediaKind::Image);
@@ -420,7 +420,7 @@ mod tests {
         let post = parse_post(html, "SC", "orig").unwrap();
         assert_eq!(post.media.len(), 1);
         assert!(post.media[0].url.contains("x=1&y=2"), "url={}", post.media[0].url);
-        assert_eq!(post.author.as_deref(), Some("someone"));
+        assert_eq!(post.author.username.as_deref(), Some("someone"));
     }
 
     #[test]
@@ -432,7 +432,8 @@ mod tests {
         </head><body></body></html>"#;
         let post = parse_post(html, "SC", "orig").unwrap();
         assert_eq!(post.media.len(), 1);
-        assert_eq!(post.author.as_deref(), Some("NASA"));
+        assert_eq!(post.author.username, None);
+        assert_eq!(post.author.display_name.as_deref(), Some("NASA"));
         assert_eq!(post.caption.as_deref(), Some("a caption"));
         assert!(post.media[0].url.contains("z=1&w=2"));
     }
@@ -467,11 +468,12 @@ mod tests {
           {"code":"SC","media_type":2,
            "image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/v/poster.jpg"}]},
            "video_versions":[{"type":101,"url":"https:\/\/instagram.fabc1-1.fna.fbcdn.net\/o1\/v\/t2\/f2\/reel.mp4?x=1&y=2"}],
-           "caption":{"text":"hello reel"},"user":{"username":"milanodascrocco"}}
+           "caption":{"text":"hello reel"},"user":{"username":"milanodascrocco","full_name":"Milano da Scrocco"}}
         ]}}}}]]]}
         </script></body></html>"#;
         let post = parse_post(html, "SC", "https://www.instagram.com/p/SC/").unwrap();
-        assert_eq!(post.author.as_deref(), Some("milanodascrocco"));
+        assert_eq!(post.author.username.as_deref(), Some("milanodascrocco"));
+        assert_eq!(post.author.display_name.as_deref(), Some("Milano da Scrocco"));
         assert_eq!(post.caption.as_deref(), Some("hello reel"));
         assert_eq!(post.media.len(), 1, "only SC's single video");
         assert_eq!(post.media[0].kind, MediaKind::Video);

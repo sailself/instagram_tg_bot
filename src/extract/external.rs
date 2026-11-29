@@ -4,8 +4,8 @@
 //! before relying on them. Sits LAST in the chain.
 
 use super::{
-    dedup_media, is_meta_cdn, map_status, media_by_ext, normalize_cdn_url, ExtractError, Extractor,
-    Media, Post,
+    dedup_media, is_meta_cdn, map_status, media_by_ext, normalize_cdn_url, Author, ExtractError,
+    Extractor, Media, Post,
 };
 use crate::config::Config;
 use async_trait::async_trait;
@@ -49,7 +49,7 @@ impl ExternalFallback {
 
     /// Jina Reader (PLAN §4.8). Needs a free key for IG; `X-No-Cache` keeps our
     /// group's links out of the shared cache.
-    async fn jina(&self, url: &str) -> Result<(Option<String>, Option<String>, Vec<Media>), ExtractError> {
+    async fn jina(&self, url: &str) -> Result<(Author, Option<String>, Vec<Media>), ExtractError> {
         let endpoint = format!("https://r.jina.ai/{url}");
         let mut req = self
             .http
@@ -98,12 +98,13 @@ impl ExternalFallback {
         let author = data
             .get("title")
             .and_then(Value::as_str)
-            .map(strip_author_title);
+            .map(Author::from_instagram_title)
+            .unwrap_or_default();
         Ok((author, caption, media))
     }
 
     /// EmbedEZ keyless: search → key, then embed. Best-effort (under-documented).
-    async fn embedez(&self, url: &str) -> Result<(Option<String>, Option<String>, Vec<Media>), ExtractError> {
+    async fn embedez(&self, url: &str) -> Result<(Author, Option<String>, Vec<Media>), ExtractError> {
         let search = format!(
             "https://embedez.com/api/v1/search?q={}",
             percent_encode(url)
@@ -148,7 +149,10 @@ impl ExternalFallback {
         let media = dedup_media(cdn_urls_in(&body));
         let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let caption = first_str(&v, &["/data/content/text", "/data/caption", "/caption"]);
-        let author = first_str(&v, &["/data/user/username", "/data/author", "/user/name"]);
+        let mut author = Author::from_profile(&v["data"]["user"]);
+        if author.display_name.is_none() {
+            author.display_name = first_str(&v, &["/data/author", "/user/name"]);
+        }
         Ok((author, caption, media))
     }
 }
@@ -201,17 +205,6 @@ fn collect_images_field(data: &Value) -> Vec<Media> {
         _ => {}
     }
     out
-}
-
-fn strip_author_title(t: &str) -> String {
-    t.split(" on Instagram")
-        .next()
-        .unwrap_or(t)
-        .split(" • ")
-        .next()
-        .unwrap_or(t)
-        .trim()
-        .to_string()
 }
 
 fn first_str(v: &Value, ptrs: &[&str]) -> Option<String> {
@@ -270,8 +263,12 @@ mod tests {
     }
 
     #[test]
-    fn strip_title() {
-        assert_eq!(strip_author_title("NASA on Instagram: \"hi\""), "NASA");
-        assert_eq!(strip_author_title("bob • Instagram"), "bob");
+    fn reader_titles_link_only_explicit_handles() {
+        let author = Author::from_instagram_title("NASA (@nasa) on Instagram: \"hi\"");
+        assert_eq!(author.username.as_deref(), Some("nasa"));
+        assert_eq!(author.display_name.as_deref(), Some("NASA"));
+        let author = Author::from_instagram_title("bob • Instagram");
+        assert_eq!(author.username, None);
+        assert_eq!(author.display_name.as_deref(), Some("bob"));
     }
 }

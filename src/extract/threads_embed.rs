@@ -7,7 +7,10 @@
 //! JSON path on multi-item carousels (no explicit ordering/`has_audio`), but a
 //! cheap second layer that also covers text-only posts.
 
-use super::{dedup_media, is_meta_cdn, normalize_cdn_url, ExtractError, Extractor, Media, Post};
+use super::{
+    dedup_media, is_meta_cdn, normalize_cdn_url, Author, ExtractError, Extractor, Media, Post,
+};
+use crate::urls::profile_username;
 use async_trait::async_trait;
 use scraper::{ElementRef, Html, Selector};
 
@@ -211,7 +214,16 @@ fn parse_embed_checked(html: &str, original_url: &str) -> Result<Option<Post>, E
     let author = root
         .select(&Selector::parse(".NameContainer a[href]").unwrap())
         .filter(|e| !excluded_quote(*e, root))
-        .find_map(|e| profile_name(e.value().attr("href")?));
+        .find_map(|e| {
+            let username = profile_name(e.value().attr("href")?)?;
+            let display_name = content_text(e)
+                .filter(|name| !name.trim_start_matches('@').eq_ignore_ascii_case(&username));
+            Some(Author {
+                username: Some(username),
+                display_name,
+            })
+        })
+        .unwrap_or_default();
     if media.is_empty() && caption.is_none() {
         return Ok(None);
     }
@@ -283,11 +295,9 @@ fn profile_name(href: &str) -> Option<String> {
         return None;
     }
     let name = url.path().trim_matches('/').strip_prefix('@')?;
-    (!name.is_empty()
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.'))
-    .then(|| name.to_string())
+    profile_username(name)
+        .filter(|username| *username == name)
+        .map(str::to_owned)
 }
 
 /// Classify only known HTTPS Instagram post targets, without fetching redirects.
@@ -418,7 +428,7 @@ mod tests {
         );
         let p = parse_response(&ordinary, "orig").unwrap();
         assert!(p.media.is_empty());
-        assert_eq!(p.author.as_deref(), Some("meow.meow.journey"));
+        assert_eq!(p.author.username.as_deref(), Some("meow.meow.journey"));
         assert_eq!(p.caption.as_deref(), Some("A linked Instagram reel."));
     }
 
@@ -437,7 +447,7 @@ mod tests {
           <div class="OuterContainer"><div class="SoloMediaContainer"><img class="img" src="https://scontent.cdninstagram.com/nested.jpg"></div></div>
         </div>"#;
         let p = parse_response(html, "orig").unwrap();
-        assert_eq!(p.author.as_deref(), Some("owner"));
+        assert_eq!(p.author.username.as_deref(), Some("owner"));
         assert_eq!(
             p.caption.as_deref(),
             Some("first\nsecond\nthird linked words")
@@ -469,12 +479,13 @@ mod tests {
     #[test]
     fn embed_single_image_with_caption_and_author() {
         let html = r#"<html><body>
-            <div class="NameContainer"><a href="/@zuck">zuck</a></div>
+            <div class="NameContainer"><a href="/@zuck">Mark Zuckerberg</a></div>
             <div class="SoloMediaContainer"><img class="img" src="https://scontent.cdninstagram.com/v/a.jpg?x=1&amp;y=2"></div>
             <div class="BodyTextContainer"><span>hello from the embed</span></div>
         </body></html>"#;
         let p = parse_embed(html, "https://www.threads.com/@zuck/post/SC").unwrap();
-        assert_eq!(p.author.as_deref(), Some("zuck"));
+        assert_eq!(p.author.username.as_deref(), Some("zuck"));
+        assert_eq!(p.author.display_name.as_deref(), Some("Mark Zuckerberg"));
         assert_eq!(p.caption.as_deref(), Some("hello from the embed"));
         assert_eq!(p.media.len(), 1);
         assert_eq!(p.media[0].kind, MediaKind::Image);
@@ -506,7 +517,7 @@ mod tests {
             p.media[1].url,
             "https://scontent.cdninstagram.com/small-post.jpg"
         );
-        assert_eq!(p.author.as_deref(), Some("feel_pale"));
+        assert_eq!(p.author.username.as_deref(), Some("feel_pale"));
         assert_eq!(p.caption.as_deref(), Some("post caption"));
     }
 
@@ -531,7 +542,7 @@ mod tests {
             </div>
         </div>"#;
         let p = parse_response(html, "orig").unwrap();
-        assert_eq!(p.author.as_deref(), Some("owner"));
+        assert_eq!(p.author.username.as_deref(), Some("owner"));
         assert_eq!(p.caption.as_deref(), Some("reused caption"));
         assert_eq!(p.media.len(), 1);
         assert_eq!(p.media[0].kind, MediaKind::Video);
@@ -641,7 +652,8 @@ mod tests {
         let p = parse_embed(html, "orig").unwrap();
         assert!(p.media.is_empty());
         assert_eq!(p.caption.as_deref(), Some("a text-only thread"));
-        assert_eq!(p.author.as_deref(), Some("someone"));
+        assert_eq!(p.author.username.as_deref(), Some("someone"));
+        assert_eq!(p.author.display_name, None);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::threads_share::ThreadsShareResolver;
 use crate::urls::{LinkTarget, Platform};
 use std::sync::Arc;
 use std::time::Instant;
-use teloxide::types::{ChatId, MessageId};
+use teloxide::types::{ChatId, MessageId, UserId};
 use tokio::sync::mpsc::Receiver;
 use tracing::Instrument;
 
@@ -25,11 +25,28 @@ pub enum ContentKind {
     Story,
 }
 
+/// Attribution for the Telegram message that supplied the mirrored link.
+#[derive(Debug, Clone)]
+pub struct Sharer {
+    pub label: String,
+    /// The user to mention by ID when their profile has no username.
+    pub mention_id: Option<UserId>,
+}
+
+impl Sharer {
+    pub fn plain(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            mention_id: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Job {
     pub chat_id: ChatId,
     pub reply_to: MessageId,
-    pub shared_by: String,
+    pub shared_by: Sharer,
     pub platform: Platform,
     pub kind: ContentKind,
     /// Canonical post URL — fetched by the chain and shown in the caption.
@@ -49,7 +66,7 @@ logged-in session, and this bot runs without one.";
 pub struct QueuedJob {
     pub chat_id: ChatId,
     pub reply_to: MessageId,
-    pub shared_by: String,
+    pub shared_by: Sharer,
     pub platform: Platform,
     pub target: LinkTarget,
 }
@@ -401,7 +418,7 @@ mod tests {
         let queued = QueuedJob {
             chat_id: ChatId(1),
             reply_to: MessageId(2),
-            shared_by: "@ann".into(),
+            shared_by: Sharer::plain("@ann"),
             platform: Platform::Threads,
             target: LinkTarget::ThreadsShare {
                 share_url: "https://www.threads.com/share/ALIAS/".into(),
@@ -485,13 +502,13 @@ mod tests {
 #[cfg(test)]
 mod story_tests {
     use super::*;
-    use crate::extract::{Media, Post};
+    use crate::extract::{Author, Media, Post};
 
     fn job(platform: Platform, kind: ContentKind) -> Job {
         Job {
             chat_id: ChatId(1),
             reply_to: MessageId(2),
-            shared_by: "@ann".into(),
+            shared_by: Sharer::plain("@ann"),
             platform,
             kind,
             original_url: "https://www.instagram.com/stories/u/123/".into(),
@@ -512,7 +529,10 @@ mod story_tests {
 
     fn post_with(n: usize, caption: Option<&str>) -> Post {
         Post {
-            author: Some("u".into()),
+            author: Author {
+                username: Some("u".into()),
+                display_name: None,
+            },
             caption: caption.map(str::to_string),
             media: (0..n)
                 .map(|i| Media::image(format!("https://scontent.cdninstagram.com/v/{i}.jpg")))
@@ -526,7 +546,7 @@ mod story_tests {
         let queued = QueuedJob {
             chat_id: ChatId(1),
             reply_to: MessageId(2),
-            shared_by: "@ann".into(),
+            shared_by: Sharer::plain("@ann"),
             platform: Platform::Instagram,
             target: LinkTarget::Story {
                 canonical_url: "https://www.instagram.com/stories/u/123/".into(),

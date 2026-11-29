@@ -8,6 +8,7 @@
 
 use regex::Regex;
 use std::sync::LazyLock;
+use url::Url;
 
 /// Which platform a detected link belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,15 @@ impl Platform {
         }
     }
 
+    pub fn profile_url(self, username: &str) -> Option<Url> {
+        let username = profile_username(username)?;
+        let url = match self {
+            Self::Instagram => format!("https://www.instagram.com/{username}/"),
+            Self::Threads => format!("https://www.threads.com/@{username}"),
+        };
+        Url::parse(&url).ok()
+    }
+
     /// Human label for user-facing failure copy ("Instagram may be …").
     pub fn label(self) -> &'static str {
         match self {
@@ -47,6 +57,17 @@ impl Platform {
             Platform::Threads => "Threads",
         }
     }
+}
+
+/// Validate a profile handle before putting it in a URL path segment.
+pub(crate) fn profile_username(username: &str) -> Option<&str> {
+    let username = username.trim();
+    let username = username.strip_prefix('@').unwrap_or(username);
+    (!matches!(username, "" | "." | "..")
+        && username
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.')))
+    .then_some(username)
 }
 
 /// The upstream resource identified by a detected link. Direct post links are

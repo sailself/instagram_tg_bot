@@ -18,9 +18,10 @@
 //! best-effort and flagged for live validation; it degrades to the outer post.
 
 use super::{
-    collect_meta_media_strict, dedup_media, ExtractError, Extractor, MediaRequirements,
+    collect_meta_media_strict, dedup_media, Author, ExtractError, Extractor, MediaRequirements,
     MetaMediaCollection, Post,
 };
+use crate::urls::profile_username;
 use async_trait::async_trait;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -148,7 +149,7 @@ fn parse_threads_post(html: &str, shortcode: &str, original_url: &str) -> ParseO
     let Ok(sel) = Selector::parse(r#"script[type="application/json"]"#) else {
         return ParseOutcome::EmptyShell;
     };
-    let mut posts: Vec<((usize, usize), Post)> = Vec::new();
+    let mut posts = Vec::new();
     let mut incomplete = false;
     let mut required = MediaRequirements::default();
     let mut parsed_scripts = 0;
@@ -200,14 +201,14 @@ fn parse_threads_post(html: &str, shortcode: &str, original_url: &str) -> ParseO
     }
 }
 
-fn candidate_score(node: &Value, post: &Post) -> (usize, usize) {
+fn candidate_score(node: &Value, post: &Post) -> (usize, usize, bool) {
     // Actual resolved attachment evidence outranks caption-only projections,
     // even if the projection happens to include a media_type discriminator.
     let structure = usize::from(node.get("media_type").and_then(Value::as_u64).is_some())
-        + usize::from(author_of(node).is_some())
+        + usize::from(username_of(node).is_some())
         + usize::from(caption_of(node).is_some())
         + usize::from(node.get("text_post_app_info").is_some());
-    (post.media.len(), structure)
+    (post.media.len(), structure, post.author.display_name.is_some())
 }
 
 /// Exact-code discovery stops at a post boundary. Embedded originals are only
@@ -369,7 +370,6 @@ fn build_post(node: &Value, original_url: &str) -> Result<Option<Post>, MediaReq
     }
     let media = collected.media;
     let mut caption = caption_of(node);
-    let author = author_of(node);
     let has_own = !media.is_empty() || caption.as_deref().is_some_and(|c| !c.trim().is_empty());
 
     if has_own {
@@ -378,7 +378,7 @@ fn build_post(node: &Value, original_url: &str) -> Result<Option<Post>, MediaReq
         // an attribution line to the inner post (don't fetch its media).
         caption = with_note(caption, inner_post(node).and_then(quote_note));
         return Ok(Some(Post {
-            author,
+            author: Author::from_profile(&node["user"]),
             caption,
             media: dedup_media(media),
             original_url: original_url.to_string(),
@@ -399,7 +399,7 @@ fn build_post(node: &Value, original_url: &str) -> Result<Option<Post>, MediaReq
                 .is_some_and(|c| !c.trim().is_empty())
         {
             return Ok(Some(Post {
-                author: author_of(inner),
+                author: Author::from_profile(&inner["user"]),
                 caption: with_note(inner_caption, reuse_note(inner)),
                 media: dedup_media(inner_media),
                 original_url: original_url.to_string(),
@@ -429,11 +429,10 @@ fn caption_of(node: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn author_of(node: &Value) -> Option<String> {
+fn username_of(node: &Value) -> Option<&str> {
     node.pointer("/user/username")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .and_then(profile_username)
 }
 
 /// The embedded quoted/reposted post, if any. Key path is best-effort and
@@ -451,11 +450,11 @@ fn inner_post(node: &Value) -> Option<&Value> {
 
 /// Attribution line for a quote-post's inner post: `🔁 Quoting @user: <url>`.
 fn quote_note(inner: &Value) -> Option<String> {
-    let user = author_of(inner)?;
+    let user = username_of(inner)?;
     match inner.get("code").and_then(Value::as_str) {
         Some(code) => Some(format!(
             "🔁 Quoting @{user}: {}",
-            crate::urls::threads_post_url(&user, code)
+            crate::urls::threads_post_url(user, code)
         )),
         None => Some(format!("🔁 Quoting @{user}")),
     }
@@ -472,14 +471,14 @@ fn reuse_note(node: &Value) -> Option<String> {
     if allowed == Some(false) {
         return None;
     }
-    let user = author_of(source)?;
-    if author_of(node).as_deref() == Some(user.as_str()) {
+    let user = username_of(source)?;
+    if username_of(node) == Some(user) {
         return None;
     }
     Some(match source.get("code").and_then(Value::as_str) {
         Some(code) => format!(
             "📎 Media from @{user}: {}",
-            crate::urls::threads_post_url(&user, code)
+            crate::urls::threads_post_url(user, code)
         ),
         None => format!("📎 Media from @{user}"),
     })
@@ -584,7 +583,7 @@ mod tests {
     fn captured_new_envelope_ignores_separate_recommendations() {
         let html = include_str!("../../tests/fixtures/threads_json_data_media.html");
         let p = post(html, "SC").unwrap();
-        assert_eq!(p.author.as_deref(), Some("example.author"));
+        assert_eq!(p.author.username.as_deref(), Some("example.author"));
         assert_eq!(p.media.len(), 1);
         assert_eq!(p.media[0].kind, MediaKind::Video);
         assert_eq!(
@@ -616,7 +615,7 @@ mod tests {
                 }
                 let p = post(&data_media(node), "SC").unwrap();
                 assert_eq!(p.media.iter().map(|m| m.kind).collect::<Vec<_>>(), kinds);
-                assert_eq!(p.author.as_deref(), Some("outer"));
+                assert_eq!(p.author.username.as_deref(), Some("outer"));
                 assert_eq!(p.caption.as_deref(), Some("outer text"));
                 if p.media[0].kind == MediaKind::Image {
                     assert!(p.media[0].url.ends_with("?a=1&b=2"));
@@ -723,10 +722,11 @@ mod tests {
 
     #[test]
     fn new_envelope_reposts_and_quotes_preserve_policy() {
-        let inner = serde_json::json!({"code":"INNER","media_type":19,"caption":{"text":"original"},"user":{"username":"original"},"text_post_app_info":{"linked_inline_media":{"media_type":2,"video_versions":[{"url":"https://scontent.cdninstagram.com/v/original.mp4"}]}}});
+        let inner = serde_json::json!({"code":"INNER","media_type":19,"caption":{"text":"original"},"user":{"username":"original","full_name":"Original Author"},"text_post_app_info":{"linked_inline_media":{"media_type":2,"video_versions":[{"url":"https://scontent.cdninstagram.com/v/original.mp4"}]}}});
         let repost = serde_json::json!({"code":"SC","user":{"username":"reposter"},"text_post_app_info":{"share_info":{"reposted_post":inner.clone()}}});
         let p = post(&data_media(repost), "SC").unwrap();
-        assert_eq!(p.author.as_deref(), Some("original"));
+        assert_eq!(p.author.username.as_deref(), Some("original"));
+        assert_eq!(p.author.display_name.as_deref(), Some("Original Author"));
         assert_eq!(p.media[0].kind, MediaKind::Video);
         let quote = serde_json::json!({"code":"SC","media_type":19,"caption":{"text":"opinion"},"user":{"username":"quoter"},"text_post_app_info":{"share_info":{"quoted_post":inner}}});
         let p = post(&data_media(quote), "SC").unwrap();
@@ -740,7 +740,7 @@ mod tests {
         // Visible source: its video is the attachment, credited like the handle
         // Threads overlays on it; the U+FFFC placeholder is dropped.
         let p = post(html, "REUSE").unwrap();
-        assert_eq!(p.author.as_deref(), Some("example.author"));
+        assert_eq!(p.author.username.as_deref(), Some("example.author"));
         assert_eq!(p.media.len(), 1, "the source video, not its poster");
         assert_eq!(p.media[0].kind, MediaKind::Video);
         assert_eq!(
@@ -825,7 +825,7 @@ mod tests {
         let repost = serde_json::json!({"code":"RP","user":{"username":"reposter"},
             "text_post_app_info":{"share_info":{"reposted_post":original}}});
         let p = post(&data_media(repost), "RP").unwrap();
-        assert_eq!(p.author.as_deref(), Some("outer"));
+        assert_eq!(p.author.username.as_deref(), Some("outer"));
         assert_eq!(p.media.len(), 1);
         assert_eq!(p.caption, Some(format!("outer\n\n{credit}")));
     }
@@ -854,7 +854,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(p.author.as_deref(), Some("ther_nice"));
+        assert_eq!(p.author.username.as_deref(), Some("ther_nice"));
         assert_eq!(p.media.len(), 1, "exactly the reused video, no poster");
         assert_eq!(p.media[0].kind, MediaKind::Video);
         let caption = p.caption.unwrap_or_default();
@@ -915,7 +915,7 @@ mod tests {
             ),
         ] {
             let p = chain.extract(url, code).await.unwrap();
-            assert_eq!(p.author.as_deref(), Some(author));
+            assert_eq!(p.author.username.as_deref(), Some(author));
             assert_eq!(p.media.len(), 1, "exactly the post attachment, no icon or poster");
             assert_eq!(p.media[0].kind, kind);
             assert!(p.media.iter().all(|m| !m.url.contains("/rsrc.php/")));
@@ -942,7 +942,7 @@ mod tests {
             ]}}}}]]]}"#,
         );
         let p = post(&html, "SC").unwrap();
-        assert_eq!(p.author.as_deref(), Some("zuck"));
+        assert_eq!(p.author.username.as_deref(), Some("zuck"));
         assert_eq!(p.caption.as_deref(), Some("a thought with a pic"));
         assert_eq!(p.media.len(), 1);
         assert_eq!(p.media[0].kind, MediaKind::Image);
@@ -990,12 +990,13 @@ mod tests {
     fn text_only_post_yields_caption_no_media() {
         let html = script(
             r#"{"thread_items":[{"post":{"code":"SC","media_type":19,
-              "caption":{"text":"just text, no media here"},"user":{"username":"someone"}}}]}"#,
+              "caption":{"text":"just text, no media here"},"user":{"username":"someone","full_name":"Example Author"}}}]}"#,
         );
         let p = post(&html, "SC").unwrap();
         assert!(p.media.is_empty());
         assert_eq!(p.caption.as_deref(), Some("just text, no media here"));
-        assert_eq!(p.author.as_deref(), Some("someone"));
+        assert_eq!(p.author.username.as_deref(), Some("someone"));
+        assert_eq!(p.author.display_name.as_deref(), Some("Example Author"));
     }
 
     #[test]
@@ -1025,7 +1026,7 @@ mod tests {
         );
         let p = post(&html, "SC").unwrap();
         assert_eq!(
-            p.author.as_deref(),
+            p.author.username.as_deref(),
             Some("author"),
             "mirror the original author"
         );
@@ -1044,7 +1045,7 @@ mod tests {
                  "code":"INNER","caption":{"text":"the original"},"user":{"username":"author"}}}}}}]}"#,
         );
         let p = post(&html, "SC").unwrap();
-        assert_eq!(p.author.as_deref(), Some("quoter"));
+        assert_eq!(p.author.username.as_deref(), Some("quoter"));
         let cap = p.caption.unwrap();
         assert!(cap.contains("hot take"), "outer text kept: {cap}");
         assert!(
@@ -1077,7 +1078,7 @@ mod tests {
         );
         let p = post(&html, "SC").unwrap();
         assert_eq!(p.caption.as_deref(), Some("看世界盃這麼貴啊😂"));
-        assert_eq!(p.author.as_deref(), Some("dr.kyle"));
+        assert_eq!(p.author.username.as_deref(), Some("dr.kyle"));
         assert_eq!(
             p.media.len(),
             1,
@@ -1121,7 +1122,7 @@ mod tests {
                   "video_versions":[{"type":101,"url":"https://scontent.cdninstagram.com/v/in.mp4"}]}}}}}}}]}"#,
         );
         let p = post(&html, "SC").unwrap();
-        assert_eq!(p.author.as_deref(), Some("author"));
+        assert_eq!(p.author.username.as_deref(), Some("author"));
         assert_eq!(p.caption.as_deref(), Some("orig"));
         assert_eq!(p.media.len(), 1);
         assert!(p.media[0].url.ends_with("in.mp4"));

@@ -2,7 +2,7 @@
 //! upstream-maintained. Weak on pure-image posts — that's why embed leads and
 //! gallery-dl (cookies) backstops images.
 
-use super::{truncate_chars, ExtractError, Extractor, Media, Post};
+use super::{truncate_chars, Author, ExtractError, Extractor, Media, Post};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::io::ErrorKind;
@@ -131,12 +131,14 @@ fn classify_stderr(stderr: &str) -> ExtractError {
 
 fn parse_info(value: &Value, original_url: &str) -> Option<Post> {
     let mut media = Vec::new();
+    let mut first_entry = None;
 
     // Carousel / multi-video posts come back as a playlist.
     if value.get("_type").and_then(Value::as_str) == Some("playlist") {
         if let Some(entries) = value.get("entries").and_then(Value::as_array) {
             for e in entries {
                 if let Some(m) = entry_media(e) {
+                    first_entry.get_or_insert(e);
                     media.push(m);
                 }
             }
@@ -149,7 +151,13 @@ fn parse_info(value: &Value, original_url: &str) -> Option<Post> {
         return None;
     }
 
-    let author = str_field(value, &["uploader", "channel", "uploader_id"]);
+    let mut author = author_of(value);
+    if let Some(entry) = first_entry.filter(|_| author.username.is_none()) {
+        let entry_author = author_of(entry);
+        if entry_author.username.is_some() || author.display_name.is_none() {
+            author = entry_author;
+        }
+    }
     let caption = str_field(value, &["description", "title"]);
 
     Some(Post {
@@ -158,6 +166,19 @@ fn parse_info(value: &Value, original_url: &str) -> Option<Post> {
         media: super::dedup_media(media),
         original_url: original_url.to_string(),
     })
+}
+
+fn author_of(value: &Value) -> Author {
+    let username = str_field(value, &["channel"]).or_else(|| {
+        // Instagram normally supplies a numeric account ID here. Older
+        // yt-dlp versions sometimes put the public username in this field.
+        str_field(value, &["uploader_id"])
+            .filter(|id| !id.bytes().all(|c| c.is_ascii_digit()))
+    });
+    Author {
+        username,
+        display_name: str_field(value, &["uploader"]),
+    }
 }
 
 /// Direct media URL for an entry: prefer top-level `url`, else the best format.
@@ -212,11 +233,12 @@ mod tests {
     #[test]
     fn parses_single_reel() {
         let v: Value = serde_json::from_str(
-            r#"{"description":"cap","uploader":"bob","url":"https://scontent.cdninstagram.com/v/r.mp4","formats":[]}"#,
+            r#"{"description":"cap","channel":"bob","uploader":"Bob Example","uploader_id":"1234","url":"https://scontent.cdninstagram.com/v/r.mp4","formats":[]}"#,
         )
         .unwrap();
         let post = parse_info(&v, "orig").unwrap();
-        assert_eq!(post.author.as_deref(), Some("bob"));
+        assert_eq!(post.author.username.as_deref(), Some("bob"));
+        assert_eq!(post.author.display_name.as_deref(), Some("Bob Example"));
         assert_eq!(post.media.len(), 1);
         assert!(post.media[0].url.ends_with("r.mp4"));
     }
@@ -235,11 +257,13 @@ mod tests {
     fn parses_playlist_carousel() {
         let v: Value = serde_json::from_str(
             r#"{"_type":"playlist","uploader":"u","title":"t","entries":[
-                {"url":"https://x/a.mp4"},{"url":"https://x/b.mp4"}]}"#,
+                {"url":"https://x/a.mp4","channel":"u","uploader":"Example User"},{"url":"https://x/b.mp4"}]}"#,
         )
         .unwrap();
         let post = parse_info(&v, "orig").unwrap();
         assert_eq!(post.media.len(), 2);
+        assert_eq!(post.author.username.as_deref(), Some("u"));
+        assert_eq!(post.author.display_name.as_deref(), Some("Example User"));
     }
 
     #[test]

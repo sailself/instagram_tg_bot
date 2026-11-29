@@ -15,10 +15,10 @@
 
 use crate::bot::TgBot;
 use crate::config::Config;
-use crate::extract::{Media, MediaKind, Post};
+use crate::extract::{Author, Media, MediaKind, Post};
 use crate::media::{download_capped, temp_filename, DownloadError};
-use crate::queue::Job;
-use crate::urls::Platform;
+use crate::queue::{Job, Sharer};
+use crate::urls::{profile_username, Platform};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use teloxide::prelude::*;
@@ -31,35 +31,29 @@ use url::Url;
 const CAPTION_LIMIT: usize = 1024; // UTF-16 code units
 const TEXT_LIMIT: usize = 4096; // UTF-16 code units
 const MAX_ALBUM: usize = 10; // Telegram media-group max
+const BYLINE_LABEL_LIMIT: usize = 128; // UTF-16 units, to leave room for the post body
 const LINK_LABEL: &str = "this";
 
 #[derive(Default)]
 pub(crate) struct ReplyText {
     pub(crate) text: String,
-    footer_url: Option<Url>,
+    entities: Vec<MessageEntity>,
 }
 
 impl ReplyText {
-    fn link_entity(&self) -> Option<MessageEntity> {
-        let url = self.footer_url.as_ref()?;
-        let offset = utf16_len(self.text.strip_suffix(LINK_LABEL)?);
-        Some(MessageEntity::text_link(
-            url.clone(),
-            offset,
-            utf16_len(LINK_LABEL),
-        ))
-    }
-
     fn with_notice(&self, notice: &str) -> Self {
-        let text = if self.text.is_empty() {
-            notice.to_string()
-        } else {
-            format!("{notice}\n\n{}", self.text)
-        };
-        Self {
-            text,
-            footer_url: self.footer_url.clone(),
+        let mut text = notice.to_owned();
+        if !self.text.is_empty() {
+            text.push_str("\n\n");
         }
+        let shift = utf16_len(&text);
+        text.push_str(&self.text);
+
+        let mut entities = self.entities.clone();
+        for entity in &mut entities {
+            entity.offset += shift;
+        }
+        Self { text, entities }
     }
 }
 
@@ -80,7 +74,7 @@ pub async fn deliver(
 
     if n == 0 {
         for part in compose_reply(&post, job.platform, &job.shared_by, TEXT_LIMIT, usize::MAX)? {
-            reply_text(bot, job, &part.text, part.link_entity()).await?;
+            reply_text(bot, job, &part.text, &part.entities).await?;
         }
         tracing::debug!(
             media = 0,
@@ -153,14 +147,14 @@ async fn try_single_url(
         MediaKind::Image => {
             bot.send_photo(job.chat_id, InputFile::url(u))
                 .caption(caption.text.as_str())
-                .caption_entities(caption.link_entity())
+                .caption_entities(caption.entities.iter().cloned())
                 .reply_parameters(rp(job))
                 .await?;
         }
         MediaKind::Video => {
             bot.send_video(job.chat_id, InputFile::url(u))
                 .caption(caption.text.as_str())
-                .caption_entities(caption.link_entity())
+                .caption_entities(caption.entities.iter().cloned())
                 .reply_parameters(rp(job))
                 .await?;
         }
@@ -181,14 +175,14 @@ async fn upload_local(
         MediaKind::Image => {
             bot.send_photo(job.chat_id, file)
                 .caption(caption.text.as_str())
-                .caption_entities(caption.link_entity())
+                .caption_entities(caption.entities.iter().cloned())
                 .reply_parameters(rp(job))
                 .await?;
         }
         MediaKind::Video => {
             bot.send_video(job.chat_id, file)
                 .caption(caption.text.as_str())
-                .caption_entities(caption.link_entity())
+                .caption_entities(caption.entities.iter().cloned())
                 .reply_parameters(rp(job))
                 .await?;
         }
@@ -343,14 +337,18 @@ fn build_input_media(kind: MediaKind, file: InputFile, caption: Option<&ReplyTex
         MediaKind::Image => {
             let mut p = InputMediaPhoto::new(file);
             if let Some(c) = caption {
-                p = p.caption(c.text.as_str()).caption_entities(c.link_entity());
+                p = p
+                    .caption(c.text.as_str())
+                    .caption_entities(c.entities.iter().cloned());
             }
             InputMedia::Photo(p)
         }
         MediaKind::Video => {
             let mut v = InputMediaVideo::new(file);
             if let Some(c) = caption {
-                v = v.caption(c.text.as_str()).caption_entities(c.link_entity());
+                v = v
+                    .caption(c.text.as_str())
+                    .caption_entities(c.entities.iter().cloned());
             }
             InputMedia::Video(v)
         }
@@ -364,18 +362,18 @@ async fn reply_media_notice(
     notice: &str,
 ) -> anyhow::Result<()> {
     let reply = caption.with_notice(notice);
-    reply_text(bot, job, &reply.text, reply.link_entity()).await
+    reply_text(bot, job, &reply.text, &reply.entities).await
 }
 
 async fn reply_text(
     bot: &TgBot,
     job: &Job,
     text: &str,
-    link_entity: Option<MessageEntity>,
+    entities: &[MessageEntity],
 ) -> anyhow::Result<()> {
     // Suppress Telegram's own unfurl of the echoed IG link (PLAN §5).
     bot.send_message(job.chat_id, text)
-        .entities(link_entity)
+        .entities(entities.iter().cloned())
         .link_preview_options(LinkPreviewOptions {
             is_disabled: true,
             url: None,
@@ -389,7 +387,7 @@ async fn reply_text(
 }
 
 pub async fn reply_failure(bot: &TgBot, job: &Job, text: &str) -> anyhow::Result<()> {
-    reply_text(bot, job, text, None).await
+    reply_text(bot, job, text, &[]).await
 }
 
 /// A periodic background task that is **aborted when this guard is dropped**.
@@ -443,27 +441,26 @@ pub(crate) fn compose_captions(post: &Post, job: &Job) -> Result<Vec<ReplyText>,
     )
 }
 
-/// Flow the author and post text across media captions or text messages. Keep
-/// the linked footer together, even if that takes a separate piece. When the
+/// Flow the post text across captions or text messages. Keep the author byline
+/// on the first piece and the linked footer on the last piece. When the
 /// album runs out of chunks, trim the last caption to leave room for the footer.
 fn compose_reply(
     post: &Post,
     platform: Platform,
-    shared_by: &str,
+    shared_by: &Sharer,
     limit: usize,
     max_msgs: usize,
 ) -> Result<Vec<ReplyText>, url::ParseError> {
     let footer_url = Url::parse(&post.original_url)?;
-    let header = post
-        .author
-        .as_ref()
-        .map(|a| format!("{} @{a}\n\n", platform.emoji()))
-        .unwrap_or_default();
     let body = post.caption.as_deref().unwrap_or("").trim();
-    let footer = format!("{shared_by} shared {LINK_LABEL}");
+    let footer = format!("{} shared {LINK_LABEL}", shared_by.label);
     let footer_len = utf16_len(&footer);
+    // Reserve a paragraph break on each side of the body, the continuation
+    // marker, and the footer so a single caption can keep the whole byline.
+    let byline_budget = limit.saturating_sub(4 + utf16_len(FLOW_MARK) + footer_len);
+    let (byline, byline_link) = author_byline(&post.author, platform, byline_budget);
 
-    let mut pieces = split_flow(&format!("{header}{body}"), limit);
+    let mut pieces = split_flow(&format!("{byline}{body}"), limit);
     if let Some(last) = pieces.last_mut() {
         if last.is_empty() {
             last.push_str(&footer);
@@ -491,13 +488,63 @@ fn compose_reply(
         .into_iter()
         .map(|text| ReplyText {
             text,
-            footer_url: None,
+            entities: Vec::new(),
         })
         .collect();
+    if let Some(first) = replies.first_mut() {
+        first.entities.extend(byline_link);
+    }
     if let Some(last) = replies.last_mut() {
-        last.footer_url = Some(footer_url);
+        if let Some(prefix) = last.text.strip_suffix(&footer) {
+            let footer_offset = utf16_len(prefix);
+            if let Some(id) = shared_by.mention_id {
+                last.entities.push(MessageEntity::text_mention_id(
+                    id,
+                    footer_offset,
+                    utf16_len(&shared_by.label),
+                ));
+            }
+            let link_len = utf16_len(LINK_LABEL);
+            last.entities.push(MessageEntity::text_link(
+                footer_url,
+                footer_offset + footer_len - link_len,
+                link_len,
+            ));
+        }
     }
     Ok(replies)
+}
+
+fn author_byline(
+    author: &Author,
+    platform: Platform,
+    budget: usize,
+) -> (String, Option<MessageEntity>) {
+    let username = author.username.as_deref().and_then(profile_username);
+    let label = author
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.replace(['\r', '\n'], " "))
+        .or_else(|| username.map(|username| format!("@{username}")));
+    let Some(mut label) = label else {
+        return (String::new(), None);
+    };
+    let prefix = format!("{} ", platform.emoji());
+    let offset = utf16_len(&prefix);
+    let label_budget = budget.saturating_sub(offset).min(BYLINE_LABEL_LIMIT);
+    if label_budget == 0 {
+        return (String::new(), None);
+    }
+    if utf16_len(&label) > label_budget {
+        let cut = word_boundary_cut(&label, label_budget - utf16_len(FLOW_MARK));
+        label = format!("{}{FLOW_MARK}", label[..cut].trim_end());
+    }
+    let link = username
+        .and_then(|username| platform.profile_url(username))
+        .map(|url| MessageEntity::text_link(url, offset, utf16_len(&label)));
+    (format!("{prefix}{label}\n\n"), link)
 }
 
 /// Length in UTF-16 code units (how Telegram counts).
@@ -569,14 +616,19 @@ fn word_boundary_cut(s: &str, budget: usize) -> usize {
 mod tests {
     use super::*;
     use crate::extract::Media;
-    use teloxide::types::MessageEntityKind;
+    use teloxide::types::{MessageEntityKind, UserId};
 
     const SHARER: &str = "@ann";
     const FOOTER: &str = "@ann shared this";
+    const SHARER_ID: UserId = UserId(7_000_000_042);
+    const SHARER_LINK: &str = "tg://user/?id=7000000042";
 
     fn post_with(author: Option<&str>, caption: Option<&str>) -> Post {
         Post {
-            author: author.map(str::to_string),
+            author: Author {
+                username: author.map(str::to_owned),
+                display_name: None,
+            },
             caption: caption.map(str::to_string),
             media: vec![Media::image("https://scontent.cdninstagram.com/v/1.jpg")],
             original_url: "https://www.instagram.com/p/SC/".into(),
@@ -584,20 +636,26 @@ mod tests {
     }
 
     fn captions(post: &Post, chunks: usize) -> Vec<ReplyText> {
-        compose_reply(post, Platform::Instagram, SHARER, CAPTION_LIMIT, chunks).unwrap()
+        let sharer = Sharer::plain(SHARER);
+        compose_reply(post, Platform::Instagram, &sharer, CAPTION_LIMIT, chunks).unwrap()
+    }
+
+    fn assert_text_link(reply: &ReplyText, link: &MessageEntity, label: &str, expected_url: &str) {
+        let encoded: Vec<_> = reply.text.encode_utf16().collect();
+        assert_eq!(
+            String::from_utf16(&encoded[link.offset..link.offset + link.length]).unwrap(),
+            label
+        );
+        assert!(matches!(
+            &link.kind,
+            MessageEntityKind::TextLink { url } if url.as_str() == expected_url
+        ));
     }
 
     fn assert_footer_link(reply: &ReplyText, expected_url: &str) {
-        let link = reply.link_entity().expect("footer link");
-        let encoded: Vec<_> = reply.text.encode_utf16().collect();
-        assert_eq!(link.offset + link.length, encoded.len());
-        assert_eq!(
-            String::from_utf16(&encoded[link.offset..]).unwrap(),
-            "this"
-        );
-        assert!(
-            matches!(link.kind, MessageEntityKind::TextLink { url } if url.as_str() == expected_url)
-        );
+        let link = reply.entities.last().expect("footer link");
+        assert_eq!(link.offset + link.length, utf16_len(&reply.text));
+        assert_text_link(reply, link, "this", expected_url);
     }
 
     #[test]
@@ -608,11 +666,27 @@ mod tests {
         assert!(caps[0].text.contains("@nasa\n\nhello 🧪 <world> & friends"));
         assert!(caps[0].text.ends_with(FOOTER));
         assert!(!caps[0].text.contains(&post.original_url));
-        assert_footer_link(&caps[0], &post.original_url);
-        assert_footer_link(
-            &caps[0].with_notice("⚠️ Couldn't fetch the media."),
-            &post.original_url,
-        );
+        let with_notice = caps[0].with_notice("⚠️ Couldn't fetch the media. 🧪");
+        for reply in [&caps[0], &with_notice] {
+            assert_eq!(reply.entities.len(), 2);
+            assert_text_link(
+                reply,
+                &reply.entities[0],
+                "@nasa",
+                "https://www.instagram.com/nasa/",
+            );
+            assert_footer_link(reply, &post.original_url);
+        }
+        for kind in [MediaKind::Image, MediaKind::Video] {
+            let file = InputFile::url(Url::parse(&post.media[0].url).unwrap());
+            let payload =
+                serde_json::to_value(build_input_media(kind, file, Some(&caps[0]))).unwrap();
+            assert_eq!(payload["caption"], caps[0].text);
+            assert_eq!(
+                payload["caption_entities"],
+                serde_json::to_value(&caps[0].entities).unwrap()
+            );
+        }
     }
 
     #[test]
@@ -625,6 +699,12 @@ mod tests {
         assert!(cap.contains('…'));
         assert!(cap.contains("xxxx"), "some caption text retained on media");
         assert!(cap.ends_with(FOOTER), "link footer survives truncation");
+        assert_text_link(
+            &caps[0],
+            &caps[0].entities[0],
+            "@u",
+            "https://www.instagram.com/u/",
+        );
     }
 
     #[test]
@@ -658,7 +738,7 @@ mod tests {
             caps[1].text.starts_with('…'),
             "second caption marks the continuation"
         );
-        assert!(caps[0].link_entity().is_none(), "footer only once");
+        assert!(caps[0].entities.is_empty(), "footer only once");
         assert_footer_link(&caps[1], &post.original_url);
         // Every word survives whole — nothing cut in half at the seam.
         let last = caps[1]
@@ -727,33 +807,104 @@ mod tests {
     }
 
     #[test]
-    fn textonly_compose_includes_author_caption_and_link() {
+    fn textonly_compose_includes_author_sharer_and_post_links() {
         let post = Post {
-            author: Some("zuck".into()),
+            author: Author {
+                username: Some("a_day_mag".into()),
+                display_name: Some("A Day Magazine 🧵 & Co.".into()),
+            },
             caption: Some("just thinking out loud".into()),
             media: vec![],
-            original_url: "https://www.threads.com/@zuck/post/ABC".into(),
+            original_url: "https://www.threads.com/@a_day_mag/post/ABC".into(),
+        };
+        let sharer = Sharer {
+            label: "Ann 🧪".into(),
+            mention_id: Some(SHARER_ID),
         };
         let replies =
-            compose_reply(&post, Platform::Threads, "Ann 🧪", TEXT_LIMIT, usize::MAX).unwrap();
+            compose_reply(&post, Platform::Threads, &sharer, TEXT_LIMIT, usize::MAX).unwrap();
         assert_eq!(replies.len(), 1);
         assert_eq!(
             replies[0].text,
-            "🧵 @zuck\n\njust thinking out loud\n\nAnn 🧪 shared this"
+            "🧵 A Day Magazine 🧵 & Co.\n\njust thinking out loud\n\nAnn 🧪 shared this"
         );
+        assert_eq!(replies[0].entities.len(), 3);
+        assert_text_link(
+            &replies[0],
+            &replies[0].entities[0],
+            "A Day Magazine 🧵 & Co.",
+            "https://www.threads.com/@a_day_mag",
+        );
+        assert_text_link(&replies[0], &replies[0].entities[1], "Ann 🧪", SHARER_LINK);
         assert_footer_link(&replies[0], &post.original_url);
     }
 
     #[test]
     fn text_only_footer_stays_together_at_message_limit() {
         let post = post_with(None, Some(&"🧪".repeat(TEXT_LIMIT / 2)));
+        let sharer = Sharer::plain(SHARER);
         let replies =
-            compose_reply(&post, Platform::Threads, SHARER, TEXT_LIMIT, usize::MAX).unwrap();
+            compose_reply(&post, Platform::Threads, &sharer, TEXT_LIMIT, usize::MAX).unwrap();
         assert_eq!(replies.len(), 2);
         assert_eq!(utf16_len(&replies[0].text), TEXT_LIMIT);
-        assert!(replies[0].link_entity().is_none());
+        assert!(replies[0].entities.is_empty());
         assert_eq!(replies[1].text, FOOTER);
         assert_footer_link(&replies[1], &post.original_url);
+    }
+
+    #[test]
+    fn byline_and_footer_links_stay_with_their_album_chunks() {
+        let mut post = post_with(Some("a_day_mag"), Some(&"🧪".repeat(700)));
+        post.author.display_name = Some("   ".into());
+        post.original_url = "https://www.threads.com/@a_day_mag/post/ABC".into();
+        let sharer = Sharer {
+            label: "-".into(),
+            mention_id: Some(SHARER_ID),
+        };
+        let replies = compose_reply(&post, Platform::Threads, &sharer, CAPTION_LIMIT, 2).unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0].entities.len(), 1);
+        assert_text_link(
+            &replies[0],
+            &replies[0].entities[0],
+            "@a_day_mag",
+            "https://www.threads.com/@a_day_mag",
+        );
+        assert!(replies[1].text.ends_with("- shared this"));
+        let with_notice = replies[1].with_notice("⚠️ Couldn't fetch the media. 🧪");
+        for reply in [&replies[1], &with_notice] {
+            assert_eq!(reply.entities.len(), 2);
+            assert_text_link(reply, &reply.entities[0], "-", SHARER_LINK);
+            assert_footer_link(reply, &post.original_url);
+        }
+    }
+
+    #[test]
+    fn author_name_does_not_become_a_guessed_profile_url() {
+        let mut post = post_with(Some("../p/wrong"), Some("photo caption"));
+        post.author.display_name = Some("A Name".into());
+        let replies = captions(&post, 1);
+        assert!(replies[0].text.starts_with("📷 A Name\n\n"));
+        assert_eq!(replies[0].entities.len(), 1);
+        assert_footer_link(&replies[0], &post.original_url);
+    }
+
+    #[test]
+    fn oversized_name_keeps_valid_byline_and_footer_ranges() {
+        let mut post = post_with(Some("nasa"), Some(&"🚀".repeat(1000)));
+        post.author.display_name = Some("⭐🚀".repeat(CAPTION_LIMIT));
+        let replies = captions(&post, 1);
+        let reply = &replies[0];
+        assert!(utf16_len(&reply.text) <= CAPTION_LIMIT);
+        let label = reply.text.lines().next().unwrap().strip_prefix("📷 ").unwrap();
+        assert!(label.ends_with('…'));
+        assert_text_link(
+            reply,
+            &reply.entities[0],
+            label,
+            "https://www.instagram.com/nasa/",
+        );
+        assert_footer_link(reply, &post.original_url);
     }
 
     #[test]

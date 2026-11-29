@@ -28,10 +28,13 @@ clean canonical `/@user/post/<code>` permalink inside the single worker before
 extraction. The alias and canonical post are both deduplicated after a
 successful delivery.
 
-Mirrored posts end with `@username shared this`, with “this” opening the
-original post. The footer uses the sender's display name if they have no
-Telegram username. The bot ignores its own messages, including replies
-**forwarded** from another chat. It processes forwards from other users and bots.
+The author byline links to the Threads or Instagram profile when the profile
+handle is available. It shows the display name when the source supplies one
+and falls back to the handle. Mirrored posts end with `@username shared this`,
+with “this” opening the original post. If the sender has no Telegram username,
+their display name links to their Telegram profile. The bot ignores its own
+messages, including replies **forwarded** from another chat. It processes
+forwards from other users and bots.
 
 **Instagram chain** (first backend that returns media wins):
 

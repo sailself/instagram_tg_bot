@@ -4,7 +4,7 @@
 use crate::bot::TgBot;
 use crate::config::Config;
 use crate::dedup::Dedup;
-use crate::queue::QueuedJob;
+use crate::queue::{QueuedJob, Sharer};
 use crate::urls::{self, DetectedLink, LinkTarget, Platform};
 use std::sync::Arc;
 use teloxide::prelude::*;
@@ -44,7 +44,7 @@ pub async fn on_message(
         .from
         .as_ref()
         .map(|u| u.username.clone().unwrap_or_else(|| u.id.0.to_string()));
-    let shared_by = sharer_label(&msg);
+    let shared_by = sharer(&msg);
 
     for link in links {
         if !link_enabled(&cfg, &link) {
@@ -96,17 +96,25 @@ pub async fn on_message(
     Ok(())
 }
 
-fn sharer_label(msg: &Message) -> String {
+fn sharer(msg: &Message) -> Sharer {
     if let Some(chat) = &msg.sender_chat {
         if let Some(username) = chat.username() {
-            return format!("@{username}");
+            return Sharer::plain(format!("@{username}"));
         }
-        return chat.title().unwrap_or("Someone").to_string();
+        return Sharer::plain(chat.title().unwrap_or("Someone"));
     }
-    msg.from.as_ref().map_or_else(
-        || "Someone".to_string(),
-        |user| user.mention().unwrap_or_else(|| user.full_name()),
-    )
+    let Some(user) = &msg.from else {
+        return Sharer::plain("Someone");
+    };
+    if let Some(mention) = user.mention() {
+        return Sharer::plain(mention);
+    }
+    let name = user.full_name();
+    let name = name.trim();
+    Sharer {
+        label: if name.is_empty() { "Someone" } else { name }.to_owned(),
+        mention_id: Some(user.id),
+    }
 }
 
 /// True when this bot authored the message: it is a forward of one of the bot's
@@ -195,10 +203,14 @@ mod tests {
     #[test]
     fn footer_credits_the_member_who_forwarded_the_link() {
         let mut msg = message(42, Some(&user_origin(99, false)));
-        assert_eq!(sharer_label(&msg), "Ann");
+        let attribution = sharer(&msg);
+        assert_eq!(attribution.label, "Ann");
+        assert_eq!(attribution.mention_id, Some(UserId(42)));
 
         msg.from.as_mut().unwrap().username = Some("ann_42".into());
-        assert_eq!(sharer_label(&msg), "@ann_42");
+        let attribution = sharer(&msg);
+        assert_eq!(attribution.label, "@ann_42");
+        assert_eq!(attribution.mention_id, None);
     }
 
     #[test]
@@ -211,7 +223,9 @@ mod tests {
             "sender_chat": {"id": -1001234567890, "title": "Group", "type": "supergroup"},
             "text": "https://www.instagram.com/p/ABC123/"
         }"#).unwrap();
-        assert_eq!(sharer_label(&msg), "Group");
+        let attribution = sharer(&msg);
+        assert_eq!(attribution.label, "Group");
+        assert_eq!(attribution.mention_id, None);
     }
 
     #[test]

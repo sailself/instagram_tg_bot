@@ -18,16 +18,25 @@
 //! best-effort and flagged for live validation; it degrades to the outer post.
 
 use super::{
-    collect_meta_media_strict, dedup_media, Author, ExtractError, Extractor, MediaRequirements,
-    MetaMediaCollection, Post,
+    collect_meta_media_strict, dedup_media, json_scripts, quoted_ascii, Author, ExtractError,
+    Extractor, Media, MediaKind, MediaRequirements, MetaMediaCollection, Post,
 };
+use crate::threads_http;
 use crate::urls::profile_username;
 use async_trait::async_trait;
-use scraper::{Html, Selector};
+use regex::Regex;
+use scraper::Html;
 use serde_json::Value;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 const MAX_ATTEMPTS: u32 = 3;
+
+static THREADS_WALL_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("(?i)log in|private|everyone|audiences").expect("valid wall hint regex")
+});
+static GEO_BLOCK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"barcelona\.geoBlockPage").expect("valid geo block regex"));
 
 pub struct ThreadsScraper {
     http: reqwest::Client,
@@ -41,48 +50,6 @@ impl ThreadsScraper {
             http,
             user_agent,
             sec_ch_ua,
-        }
-    }
-
-    /// Fetch the post page with a *coherent* desktop-browser header set — the
-    /// load-bearing requirement (a mismatched/crawler UA returns the empty SPA
-    /// shell). The UA + `sec-ch-ua` are hot-config (PLAN conventions).
-    async fn fetch(&self, url: &str) -> Result<String, ExtractError> {
-        let resp = self
-            .http
-            .get(url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(
-                reqwest::header::ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .header("sec-ch-ua", &self.sec_ch_ua)
-            .header("sec-ch-ua-mobile", "?0")
-            .header("sec-ch-ua-platform", "\"Windows\"")
-            .header("sec-fetch-dest", "document")
-            .header("sec-fetch-mode", "navigate")
-            .header("sec-fetch-site", "none")
-            .header("upgrade-insecure-requests", "1")
-            .send()
-            .await
-            .map_err(|e| ExtractError::Transient(format!("threads net: {e}")))?;
-
-        let status = resp.status();
-        if status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .map_err(|e| ExtractError::Transient(format!("threads body: {e}")))?;
-            tracing::debug!(
-                status = status.as_u16(),
-                bytes = body.len(),
-                "threads fetch ok"
-            );
-            Ok(body)
-        } else {
-            tracing::debug!(status = status.as_u16(), "threads fetch non-success");
-            Err(super::threads_status(status.as_u16()))
         }
     }
 }
@@ -100,7 +67,16 @@ impl Extractor for ThreadsScraper {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(300 * (1 << attempt))).await;
             }
-            match self.fetch(url).await {
+            match threads_http::fetch_html(
+                &self.http,
+                url,
+                &self.user_agent,
+                &self.sec_ch_ua,
+                false,
+                "threads",
+            )
+            .await
+            {
                 Ok(html) => match parse_threads_post(&html, shortcode, url) {
                     ParseOutcome::Post(post) => return Ok(post),
                     ParseOutcome::LoginWalled => return Err(ExtractError::Restricted),
@@ -145,18 +121,18 @@ enum ParseOutcome {
 /// Inspect each JSON script once, independently of Relay operation/envelope names.
 /// Recommendations are not evidence that the requested post was removed.
 fn parse_threads_post(html: &str, shortcode: &str, original_url: &str) -> ParseOutcome {
-    let doc = Html::parse_document(html);
-    let Ok(sel) = Selector::parse(r#"script[type="application/json"]"#) else {
-        return ParseOutcome::EmptyShell;
-    };
     let mut posts = Vec::new();
     let mut incomplete = false;
     let mut required = MediaRequirements::default();
     let mut parsed_scripts = 0;
     let mut targets = 0;
-    for script in doc.select(&sel) {
-        let text = script.text().collect::<String>();
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+    let mut buf = [0u8; 64];
+    let needle = quoted_ascii(shortcode, &mut buf).unwrap_or(shortcode);
+    for raw in json_scripts(html) {
+        if !raw.contains(needle) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
         parsed_scripts += 1;
@@ -290,32 +266,15 @@ fn collect_threads_media(node: &Value) -> MetaMediaCollection {
     }
     // URL dedup applies to evidence as well as delivery. Preserve only the
     // unresolved deficit in addition to distinct usable attachments.
-    let before_images = media
-        .media
-        .iter()
-        .filter(|m| m.kind == super::MediaKind::Image)
-        .count();
-    let before_videos = media.media.len() - before_images;
-    let before_total = media.media.len();
+    let count_images = |items: &[Media]| items.iter().filter(|m| m.kind == MediaKind::Image).count();
+    let (before_total, before_images) = (media.media.len(), count_images(&media.media));
     media.media = dedup_media(media.media);
-    let after_images = media
-        .media
-        .iter()
-        .filter(|m| m.kind == super::MediaKind::Image)
-        .count();
-    let after_videos = media.media.len() - after_images;
-    media.required.total = media
-        .required
-        .total
-        .saturating_sub(before_total - media.media.len());
-    media.required.images = media
-        .required
-        .images
-        .saturating_sub(before_images - after_images);
-    media.required.videos = media
-        .required
-        .videos
-        .saturating_sub(before_videos - after_videos);
+    let (after_total, after_images) = (media.media.len(), count_images(&media.media));
+    let dup_images = before_images - after_images;
+    let dup_videos = (before_total - before_images) - (after_total - after_images);
+    media.required.total = media.required.total.saturating_sub(before_total - after_total);
+    media.required.images = media.required.images.saturating_sub(dup_images);
+    media.required.videos = media.required.videos.saturating_sub(dup_videos);
     media.incomplete = !media.required.is_satisfied_by(&media.media);
     media
 }
@@ -380,7 +339,7 @@ fn build_post(node: &Value, original_url: &str) -> Result<Option<Post>, MediaReq
         return Ok(Some(Post {
             author: Author::from_profile(&node["user"]),
             caption,
-            media: dedup_media(media),
+            media,
             original_url: original_url.to_string(),
         }));
     }
@@ -401,7 +360,7 @@ fn build_post(node: &Value, original_url: &str) -> Result<Option<Post>, MediaReq
             return Ok(Some(Post {
                 author: Author::from_profile(&inner["user"]),
                 caption: with_note(inner_caption, reuse_note(inner)),
-                media: dedup_media(inner_media),
+                media: inner_media,
                 original_url: original_url.to_string(),
             }));
         }
@@ -485,48 +444,71 @@ fn reuse_note(node: &Value) -> Option<String> {
 }
 
 pub(super) fn looks_login_walled(html: &str) -> bool {
+    if has_restricted_route_in_scripts(html) {
+        return true;
+    }
+    if !THREADS_WALL_HINT_RE.is_match(html) {
+        return false;
+    }
     let doc = Html::parse_document(html);
+    has_visible_wall_text(&doc)
+}
+
+pub(super) fn looks_login_walled_with_doc(html: &str, doc: &Html) -> bool {
+    has_restricted_route_in_scripts(html)
+        || (THREADS_WALL_HINT_RE.is_match(html) && has_visible_wall_text(doc))
+}
+
+fn has_restricted_route_in_scripts(html: &str) -> bool {
+    if !GEO_BLOCK_RE.is_match(html) {
+        return false;
+    }
     // Threads renders this audience wall client-side. Recognize the active
     // route payload observed on DdWjmkgDnI3, not arbitrary bundle strings.
-    if let Ok(selector) = Selector::parse(r#"script[type="application/json"]"#) {
-        for script in doc.select(&selector) {
-            let text = script.text().collect::<String>();
-            if !text.contains("initialRouteInfo") {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                if has_restricted_route(&value) {
-                    return true;
-                }
+    for raw in json_scripts(html) {
+        if !raw.contains("initialRouteInfo") || !raw.contains("barcelona.geoBlockPage") {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(raw) {
+            if has_restricted_route(&value) {
+                return true;
             }
         }
     }
-    // Also inspect visible page text, never JS string tables or metadata.
-    let visible = doc
-        .tree
-        .nodes()
-        .filter_map(|node| {
-            let text = node.value().as_text()?;
-            if node
-                .ancestors()
-                .filter_map(scraper::ElementRef::wrap)
-                .any(|e| {
-                    matches!(e.value().name(), "script" | "style" | "template" | "head")
-                        || e.value().attr("hidden").is_some()
-                        || e.value().attr("aria-hidden") == Some("true")
-                })
-            {
-                return None;
+    false
+}
+
+fn has_visible_wall_text(doc: &Html) -> bool {
+    // Inspect visible page text, never JS string tables or metadata.
+    let mut text = String::new();
+    for node in doc.tree.nodes() {
+        let Some(t) = node.value().as_text() else {
+            continue;
+        };
+        if node
+            .ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .any(|e| {
+                matches!(e.value().name(), "script" | "style" | "template" | "head")
+                    || e.value().attr("hidden").is_some()
+                    || e.value().attr("aria-hidden") == Some("true")
+            })
+        {
+            continue;
+        }
+        for word in t.text.split_whitespace() {
+            if !text.is_empty() {
+                text.push(' ');
             }
-            Some(text.text.as_ref())
-        })
-        .collect::<Vec<&str>>()
-        .join(" ");
-    let text = visible
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+            if word.is_ascii() {
+                for b in word.bytes() {
+                    text.push(b.to_ascii_lowercase() as char);
+                }
+            } else {
+                text.push_str(&word.to_lowercase());
+            }
+        }
+    }
     text.contains("log in to see")
         || text.contains("this account is private")
         || text.contains("this content isn't available to everyone")

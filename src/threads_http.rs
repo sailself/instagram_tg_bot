@@ -9,15 +9,79 @@ use url::Url;
 
 const MAX_COOKIE_BYTES: u64 = 1024 * 1024;
 
+pub(crate) fn is_threads_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("threads.com")
+        || host.eq_ignore_ascii_case("www.threads.com")
+        || host.eq_ignore_ascii_case("threads.net")
+        || host.eq_ignore_ascii_case("www.threads.net")
+}
+
 pub(crate) fn is_threads_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port_or_known_default() == Some(443)
         && url.username().is_empty()
         && url.password().is_none()
-        && matches!(
-            url.host_str(),
-            Some("threads.com" | "www.threads.com" | "threads.net" | "www.threads.net")
+        && url.host_str().is_some_and(is_threads_host)
+}
+
+pub(crate) fn threads_request(
+    http: &Client,
+    url: &str,
+    user_agent: &str,
+    sec_ch_ua: &str,
+    embed: bool,
+) -> reqwest::RequestBuilder {
+    let req = http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         )
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header("sec-ch-ua", sec_ch_ua)
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", "\"Windows\"")
+        .header("sec-fetch-mode", "navigate");
+    if embed {
+        req.header("sec-fetch-dest", "iframe")
+            .header("sec-fetch-site", "cross-site")
+    } else {
+        req.header("sec-fetch-dest", "document")
+            .header("sec-fetch-site", "none")
+            .header("upgrade-insecure-requests", "1")
+    }
+}
+
+pub(crate) async fn fetch_html(
+    http: &Client,
+    url: &str,
+    user_agent: &str,
+    sec_ch_ua: &str,
+    embed: bool,
+    label: &str,
+) -> Result<String, crate::extract::ExtractError> {
+    let resp = threads_request(http, url, user_agent, sec_ch_ua, embed)
+        .send()
+        .await
+        .map_err(|e| crate::extract::ExtractError::Transient(format!("{label} net: {e}")))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| crate::extract::ExtractError::Transient(format!("{label} body: {e}")))?;
+        tracing::debug!(
+            status = status.as_u16(),
+            bytes = body.len(),
+            "{label} fetch ok"
+        );
+        Ok(body)
+    } else {
+        tracing::debug!(status = status.as_u16(), "{label} fetch non-success");
+        Err(crate::extract::threads_status(status.as_u16()))
+    }
 }
 
 pub fn clients(path: Option<&str>) -> anyhow::Result<(Client, Client)> {
@@ -25,6 +89,8 @@ pub fn clients(path: Option<&str>) -> anyhow::Result<(Client, Client)> {
     let build = |redirect| {
         let mut builder = Client::builder()
             .timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
             .redirect(redirect);
         if let Some(store) = &cookies {
             builder = builder.cookie_provider(store.clone());
@@ -136,24 +202,32 @@ impl ThreadsCookies {
             return None;
         }
         let host = url.host_str()?;
-        let pairs: Vec<_> = self
-            .0
-            .iter()
-            .filter(|c| {
-                let domain_matches =
-                    host == c.domain || (c.subdomains && host.ends_with(&format!(".{}", c.domain)));
-                let path_matches = url.path() == c.path
-                    || (url.path().starts_with(&c.path)
-                        && (c.path.ends_with('/')
-                            || url.path().as_bytes().get(c.path.len()) == Some(&b'/')));
-                domain_matches && path_matches && (c.expires == 0 || c.expires > now)
-            })
-            .map(|c| c.pair.as_str())
-            .collect();
-        if pairs.is_empty() {
+        let req_path = url.path();
+        let mut buf = String::new();
+        for c in &self.0 {
+            let domain_matches = host == c.domain
+                || (c.subdomains
+                    && host.len() > c.domain.len()
+                    && host.as_bytes()[host.len() - c.domain.len() - 1] == b'.'
+                    && host.ends_with(&c.domain));
+            if !domain_matches {
+                continue;
+            }
+            let path_matches = req_path == c.path
+                || (req_path.starts_with(&c.path)
+                    && (c.path.ends_with('/')
+                        || req_path.as_bytes().get(c.path.len()) == Some(&b'/')));
+            if path_matches && (c.expires == 0 || c.expires > now) {
+                if !buf.is_empty() {
+                    buf.push_str("; ");
+                }
+                buf.push_str(&c.pair);
+            }
+        }
+        if buf.is_empty() {
             return None;
         }
-        let mut header = HeaderValue::from_str(&pairs.join("; ")).ok()?;
+        let mut header = HeaderValue::from_str(&buf).ok()?;
         header.set_sensitive(true);
         Some(header)
     }

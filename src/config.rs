@@ -3,10 +3,19 @@
 //! Cookieless-first: `IG_COOKIES_PATH` and `FALLBACK_PROVIDER` are unset by
 //! default, so gallery-dl and the external fallback stay inactive (PLAN §0).
 
-use crate::error::AppError;
 use std::path::PathBuf;
 use std::time::Duration;
+use thiserror::Error;
 use url::Url;
+
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("missing required env var: {0}")]
+    MissingEnv(&'static str),
+
+    #[error("invalid value for {var}: {msg}")]
+    InvalidEnv { var: &'static str, msg: String },
+}
 
 /// A realistic desktop-Chrome UA; hot-config via `USER_AGENT` (PLAN §4.4).
 /// Used for CDN media downloads.

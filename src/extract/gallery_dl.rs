@@ -3,14 +3,12 @@
 //! set — inactive under the cookieless-first default.
 
 use super::{
-    dedup_media, is_meta_cdn, media_by_ext, normalize_cdn_url, truncate_chars, Author, ExtractError,
+    dedup_media, is_meta_cdn, media_by_ext, normalize_cdn_url, run_json_tool, Author, ExtractError,
     Extractor, Post,
 };
 use crate::urls::profile_username;
 use async_trait::async_trait;
 use serde_json::Value;
-use std::io::ErrorKind;
-use tokio::process::Command;
 
 pub struct GalleryDlExtractor {
     path: String,
@@ -30,37 +28,16 @@ impl Extractor for GalleryDlExtractor {
     }
 
     async fn extract(&self, url: &str, _shortcode: &str) -> Result<Post, ExtractError> {
-        let mut cmd = Command::new(&self.path);
-        cmd.arg("-j")
-            .arg("--cookies")
-            .arg(&self.cookies)
-            .arg("--sleep-request")
-            .arg("2.0")
-            .arg(url);
-
-        let output = match cmd.output().await {
-            Ok(o) => o,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(ExtractError::Unavailable(format!(
-                    "gallery-dl binary not found at '{}'",
-                    self.path
-                )));
-            }
-            Err(e) => return Err(ExtractError::Transient(format!("gallery-dl spawn: {e}"))),
-        };
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-            tracing::debug!(
-                code = output.status.code(),
-                stderr = %truncate_chars(stderr.trim(), 300),
-                "gallery-dl non-zero exit"
-            );
-            return Err(classify_stderr(&stderr));
-        }
-
-        tracing::debug!(stdout_bytes = output.stdout.len(), "gallery-dl ok");
-        let value: Value = serde_json::from_slice(&output.stdout)
+        let args = [
+            "-j".to_string(),
+            "--cookies".to_string(),
+            self.cookies.clone(),
+            "--sleep-request".to_string(),
+            "2.0".to_string(),
+            url.to_string(),
+        ];
+        let stdout = run_json_tool("gallery-dl", &self.path, &args, classify_stderr).await?;
+        let value: Value = serde_json::from_slice(&stdout)
             .map_err(|e| ExtractError::Transient(format!("gallery-dl json: {e}")))?;
         parse(&value, url).ok_or(ExtractError::NotFound)
     }

@@ -6,6 +6,7 @@ use crate::bot::{sender, TgBot};
 use crate::config::Config;
 use crate::dedup::Dedup;
 use crate::extract::{ExtractError, ExtractorChain, Post};
+use crate::ig_share::IgShareResolver;
 use crate::metrics::Metrics;
 use crate::threads_share::ThreadsShareResolver;
 use crate::urls::{LinkTarget, Platform};
@@ -79,7 +80,9 @@ impl QueuedJob {
     fn kind(&self) -> ContentKind {
         match self.target {
             LinkTarget::Story { .. } => ContentKind::Story,
-            LinkTarget::Post { .. } | LinkTarget::ThreadsShare { .. } => ContentKind::Post,
+            LinkTarget::Post { .. }
+            | LinkTarget::ThreadsShare { .. }
+            | LinkTarget::InstagramShare { .. } => ContentKind::Post,
         }
     }
 
@@ -104,6 +107,7 @@ pub struct Chains {
     /// `None` when no cookies are configured — stories are login-walled, so
     /// story jobs then get [`NO_STORY_SESSION_NOTICE`] instead of a chain.
     pub instagram_story: Option<Arc<ExtractorChain>>,
+    pub instagram_share: Arc<IgShareResolver>,
     pub threads: Arc<ExtractorChain>,
     pub threads_share: Arc<ThreadsShareResolver>,
 }
@@ -144,11 +148,11 @@ impl ClaimSet {
     }
 
     /// Claim another identity. Returns true when another job already owns it.
-    async fn claim(&mut self, dedup: &Dedup, key: String) -> bool {
+    fn claim(&mut self, dedup: &Dedup, key: String) -> bool {
         if self.keys.iter().any(|owned| owned == &key) {
             return false;
         }
-        if dedup.seen_or_claim(&key).await {
+        if dedup.seen_or_claim(&key) {
             true
         } else {
             self.keys.push(key);
@@ -156,9 +160,9 @@ impl ClaimSet {
         }
     }
 
-    async fn release_all(self, dedup: &Dedup) {
+    fn release_all(self, dedup: &Dedup) {
         for key in self.keys {
-            dedup.forget(&key).await;
+            dedup.forget(&key);
         }
     }
 }
@@ -174,7 +178,17 @@ pub async fn run_worker(
     metrics: Arc<Metrics>,
 ) {
     tracing::info!("worker started (concurrency = 1)");
+    let mut last_finished: Option<Instant> = None;
     while let Some(job) = rx.recv().await {
+        // Pace consecutive requests by the remaining deficit since the last job
+        // finished, so idle gaps don't incur an extra sleep (PLAN §4.6).
+        if let Some(prev) = last_finished {
+            if let Some(wait) = cfg.request_pacing.checked_sub(prev.elapsed()) {
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
         let seq = metrics.record_received();
         // One span per job: every downstream line is tagged automatically, so
         // a post's whole lifecycle is greppable. `id` is the namespaced dedup
@@ -183,8 +197,7 @@ pub async fn run_worker(
         process_job(&bot, &chains, &http, &cfg, &dedup, &metrics, &job)
             .instrument(span)
             .await;
-        // Pace requests so we don't hammer the upstream (PLAN §4.6).
-        tokio::time::sleep(cfg.request_pacing).await;
+        last_finished = Some(Instant::now());
     }
     tracing::warn!("worker channel closed; exiting");
 }
@@ -208,7 +221,7 @@ async fn process_job(
         // Keep the indicator alive through share resolution, extraction, and
         // delivery. It is aborted when this future completes or is timed out.
         let _typing = sender::typing_indicator(bot, queued.chat_id);
-        let job = match resolve_job(queued, chains, dedup, &mut claims).await {
+        let job = match resolve_job(queued, chains, cfg, dedup, &mut claims).await {
             Ok(Some(job)) => job,
             Ok(None) => return Ok(Outcome::Duplicate),
             Err(error) => return report_extract_error(bot, &reply_context, error).await,
@@ -229,7 +242,7 @@ async fn process_job(
             tracing::info!(media, elapsed_ms = elapsed_ms(started), "delivered");
         }
         Ok(Ok(Outcome::Duplicate)) => {
-            claims.release_all(dedup).await;
+            claims.release_all(dedup);
             tracing::info!(
                 elapsed_ms = elapsed_ms(started),
                 "resolved canonical post already deduped"
@@ -239,7 +252,7 @@ async fn process_job(
         // can retry — only a delivered post stays deduped (PLAN §4.6).
         Ok(Ok(Outcome::Unavailable)) => {
             metrics.record_failed();
-            claims.release_all(dedup).await;
+            claims.release_all(dedup);
             tracing::info!(
                 elapsed_ms = elapsed_ms(started),
                 "post unavailable; user notified"
@@ -247,12 +260,12 @@ async fn process_job(
         }
         Ok(Err(e)) => {
             metrics.record_failed();
-            claims.release_all(dedup).await;
+            claims.release_all(dedup);
             tracing::warn!(error = %e, elapsed_ms = elapsed_ms(started), "job failed");
         }
         Err(_) => {
             metrics.record_timed_out();
-            claims.release_all(dedup).await;
+            claims.release_all(dedup);
             tracing::warn!(elapsed_ms = elapsed_ms(started), "job timed out");
             let _ = sender::reply_failure(
                 bot,
@@ -267,15 +280,18 @@ async fn process_job(
 async fn resolve_job(
     queued: &QueuedJob,
     chains: &Chains,
+    cfg: &Config,
     dedup: &Dedup,
     claims: &mut ClaimSet,
 ) -> Result<Option<Job>, ExtractError> {
-    let (original_url, shortcode) = match &queued.target {
+    let (kind, original_url, shortcode) = match &queued.target {
         LinkTarget::Post {
             canonical_url,
             shortcode,
-        } => (canonical_url.clone(), shortcode.clone()),
-        LinkTarget::Story { canonical_url, id } => (canonical_url.clone(), id.clone()),
+        } => (ContentKind::Post, canonical_url.clone(), shortcode.clone()),
+        LinkTarget::Story { canonical_url, id } => {
+            (ContentKind::Story, canonical_url.clone(), id.clone())
+        }
         LinkTarget::ThreadsShare { share_url, .. } => {
             if queued.platform != Platform::Threads {
                 return Err(ExtractError::Unavailable(
@@ -284,10 +300,29 @@ async fn resolve_job(
             }
             let resolved = chains.threads_share.resolve(share_url).await?;
             let canonical_key = queued.platform.dedup_key(&resolved.shortcode);
-            if claims.claim(dedup, canonical_key).await {
+            if claims.claim(dedup, canonical_key) {
                 return Ok(None);
             }
-            (resolved.canonical_url, resolved.shortcode)
+            (ContentKind::Post, resolved.canonical_url, resolved.shortcode)
+        }
+        LinkTarget::InstagramShare { share_url, .. } => {
+            if queued.platform != Platform::Instagram {
+                return Err(ExtractError::Unavailable(
+                    "share aliases are only valid for Instagram".into(),
+                ));
+            }
+            let resolved = chains.instagram_share.resolve(share_url).await?;
+            if resolved.kind == ContentKind::Story && !cfg.ig_stories_enabled {
+                return Ok(None);
+            }
+            let canonical_key = match resolved.kind {
+                ContentKind::Post => Platform::Instagram.dedup_key(&resolved.id),
+                ContentKind::Story => format!("ig-story:{}", resolved.id),
+            };
+            if claims.claim(dedup, canonical_key) {
+                return Ok(None);
+            }
+            (resolved.kind, resolved.canonical_url, resolved.id)
         }
     };
     Ok(Some(Job {
@@ -295,7 +330,7 @@ async fn resolve_job(
         reply_to: queued.reply_to,
         shared_by: queued.shared_by.clone(),
         platform: queued.platform,
-        kind: queued.kind(),
+        kind,
         original_url,
         shortcode,
     }))
@@ -428,74 +463,89 @@ mod tests {
         assert_eq!(queued.dedup_key(), "th-share:ALIAS");
     }
 
-    #[tokio::test]
-    async fn share_failure_releases_alias_and_canonical_claims() {
+    #[test]
+    fn queued_ig_share_job_uses_alias_ingress_key() {
+        let queued = QueuedJob {
+            chat_id: ChatId(1),
+            reply_to: MessageId(2),
+            shared_by: Sharer::plain("@ann"),
+            platform: Platform::Instagram,
+            target: LinkTarget::InstagramShare {
+                share_url: "https://www.instagram.com/share/FcybFpiAI/".into(),
+                token: "FcybFpiAI".into(),
+            },
+        };
+        assert_eq!(queued.dedup_key(), "ig-share:FcybFpiAI");
+    }
+
+    #[test]
+    fn share_failure_releases_alias_and_canonical_claims() {
         let dedup = Dedup::new(Duration::from_secs(60));
         let alias = "th-share:ALIAS".to_string();
         let canonical = "th:POST".to_string();
         assert!(
-            !dedup.seen_or_claim(&alias).await,
+            !dedup.seen_or_claim(&alias),
             "handler owns alias claim"
         );
 
         let mut claims = ClaimSet::new(alias.clone());
         assert!(
-            !claims.claim(&dedup, canonical.clone()).await,
+            !claims.claim(&dedup, canonical.clone()),
             "canonical was new"
         );
-        claims.release_all(&dedup).await;
+        claims.release_all(&dedup);
 
         assert!(
-            !dedup.seen_or_claim(&alias).await,
+            !dedup.seen_or_claim(&alias),
             "alias released for retry"
         );
         assert!(
-            !dedup.seen_or_claim(&canonical).await,
+            !dedup.seen_or_claim(&canonical),
             "canonical released for retry"
         );
     }
 
-    #[tokio::test]
-    async fn canonical_duplicate_releases_only_the_alias_claim() {
+    #[test]
+    fn canonical_duplicate_releases_only_the_alias_claim() {
         let dedup = Dedup::new(Duration::from_secs(60));
         let alias = "th-share:ALIAS".to_string();
         let canonical = "th:POST".to_string();
-        assert!(!dedup.seen_or_claim(&alias).await);
+        assert!(!dedup.seen_or_claim(&alias));
         assert!(
-            !dedup.seen_or_claim(&canonical).await,
+            !dedup.seen_or_claim(&canonical),
             "another job owns canonical"
         );
 
         let mut claims = ClaimSet::new(alias.clone());
         assert!(
-            claims.claim(&dedup, canonical.clone()).await,
+            claims.claim(&dedup, canonical.clone()),
             "canonical is duplicate"
         );
-        claims.release_all(&dedup).await;
+        claims.release_all(&dedup);
 
         assert!(
-            !dedup.seen_or_claim(&alias).await,
+            !dedup.seen_or_claim(&alias),
             "temporary alias released"
         );
         assert!(
-            dedup.seen_or_claim(&canonical).await,
+            dedup.seen_or_claim(&canonical),
             "foreign canonical claim retained"
         );
     }
 
-    #[tokio::test]
-    async fn successful_share_keeps_alias_and_canonical_claims() {
+    #[test]
+    fn successful_share_keeps_alias_and_canonical_claims() {
         let dedup = Dedup::new(Duration::from_secs(60));
         let alias = "th-share:ALIAS".to_string();
         let canonical = "th:POST".to_string();
-        assert!(!dedup.seen_or_claim(&alias).await);
+        assert!(!dedup.seen_or_claim(&alias));
 
         let mut claims = ClaimSet::new(alias.clone());
-        assert!(!claims.claim(&dedup, canonical.clone()).await);
+        assert!(!claims.claim(&dedup, canonical.clone()));
         drop(claims); // delivery success deliberately retains owned claims
 
-        assert!(dedup.seen_or_claim(&alias).await);
-        assert!(dedup.seen_or_claim(&canonical).await);
+        assert!(dedup.seen_or_claim(&alias));
+        assert!(dedup.seen_or_claim(&canonical));
     }
 }
 
@@ -520,6 +570,7 @@ mod story_tests {
         Chains {
             instagram: Arc::new(ExtractorChain::new(vec![])),
             instagram_story: story,
+            instagram_share: Arc::new(IgShareResolver::new("ua".into()).expect("ig resolver")),
             threads: Arc::new(ExtractorChain::new_accepting_textonly(vec![])),
             threads_share: Arc::new(
                 ThreadsShareResolver::new("ua".into(), "ch".into()).expect("resolver"),

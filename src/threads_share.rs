@@ -1,4 +1,5 @@
 use crate::extract::{threads_status, ExtractError};
+use crate::threads_http::{is_threads_url, threads_request};
 use crate::urls::threads_post_url;
 use reqwest::StatusCode;
 #[cfg(test)]
@@ -42,25 +43,16 @@ impl ThreadsShareResolver {
     pub async fn resolve(&self, share_url: &str) -> Result<ResolvedThreadsPost, ExtractError> {
         let mut state = RedirectState::new(share_url)?;
         loop {
-            let response = self
-                .http
-                .get(state.request_url())
-                .header(reqwest::header::USER_AGENT, &self.user_agent)
-                .header(
-                    reqwest::header::ACCEPT,
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                )
-                .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-                .header("sec-ch-ua", &self.sec_ch_ua)
-                .header("sec-ch-ua-mobile", "?0")
-                .header("sec-ch-ua-platform", "\"Windows\"")
-                .header("sec-fetch-dest", "document")
-                .header("sec-fetch-mode", "navigate")
-                .header("sec-fetch-site", "none")
-                .header("upgrade-insecure-requests", "1")
-                .send()
-                .await
-                .map_err(|e| ExtractError::Transient(format!("Threads share redirect: {e}")))?;
+            let response = threads_request(
+                &self.http,
+                state.request_url(),
+                &self.user_agent,
+                &self.sec_ch_ua,
+                false,
+            )
+            .send()
+            .await
+            .map_err(|e| ExtractError::Transient(format!("Threads share redirect: {e}")))?;
             let status = response.status();
             let location = response
                 .headers()
@@ -141,18 +133,17 @@ impl RedirectState {
 }
 
 fn parse_post_target(target: &Url) -> Option<ResolvedThreadsPost> {
-    if !is_safe_threads_url(target) {
+    if !is_threads_url(target) {
         return None;
     }
-    let segments: Vec<_> = target
-        .path_segments()?
-        .filter(|part| !part.is_empty())
-        .collect();
-    if segments.len() != 3 || !segments[0].starts_with('@') || segments[1] != "post" {
+    let mut segs = target.path_segments()?.filter(|part| !part.is_empty());
+    let first = segs.next()?;
+    let second = segs.next()?;
+    let shortcode = segs.next()?;
+    if segs.next().is_some() || !first.starts_with('@') || second != "post" {
         return None;
     }
-    let username = &segments[0][1..];
-    let shortcode = segments[2];
+    let username = &first[1..];
     if username.is_empty()
         || !username
             .chars()
@@ -170,33 +161,24 @@ fn parse_post_target(target: &Url) -> Option<ResolvedThreadsPost> {
     })
 }
 
-fn is_threads_host(host: &str) -> bool {
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "threads.com" | "www.threads.com" | "threads.net" | "www.threads.net"
-    )
-}
-
-fn is_safe_threads_url(target: &Url) -> bool {
-    target.scheme() == "https"
-        && target.host_str().is_some_and(is_threads_host)
-        && target.port_or_known_default() == Some(443)
-        && target.username().is_empty()
-        && target.password().is_none()
-}
-
 fn is_share_target(target: &Url) -> bool {
-    if !is_safe_threads_url(target) {
+    if !is_threads_url(target) {
         return false;
     }
     let Some(segments) = target.path_segments() else {
         return false;
     };
-    let segments: Vec<_> = segments.filter(|part| !part.is_empty()).collect();
-    segments.len() == 2
-        && segments[0] == "share"
-        && !segments[1].is_empty()
-        && segments[1]
+    let mut segs = segments.filter(|part| !part.is_empty());
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    let Some(token) = segs.next() else {
+        return false;
+    };
+    segs.next().is_none()
+        && first == "share"
+        && !token.is_empty()
+        && token
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }

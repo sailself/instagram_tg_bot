@@ -3,8 +3,9 @@
 use crate::{config::Config, urls::profile_username};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::io::ErrorKind;
 use thiserror::Error;
+use tokio::process::Command;
 use url::Url;
 
 pub mod embed;
@@ -27,10 +28,6 @@ pub struct Media {
     /// Direct CDN URL. Captured verbatim — never trim/reorder query params, and
     /// HTML-decode before use (PLAN §4.1, §6).
     pub url: String,
-    /// Reserved: set when a backend pre-downloads to disk (PLAN §3.3 / §6).
-    /// The delivery ladder currently downloads on demand into its own temp dir.
-    #[allow(dead_code)]
-    pub local_path: Option<PathBuf>,
 }
 
 impl Media {
@@ -38,14 +35,12 @@ impl Media {
         Self {
             kind: MediaKind::Image,
             url: url.into(),
-            local_path: None,
         }
     }
     pub fn video(url: impl Into<String>) -> Self {
         Self {
             kind: MediaKind::Video,
             url: url.into(),
-            local_path: None,
         }
     }
 }
@@ -263,20 +258,166 @@ impl ExtractorChain {
 // Shared helpers used by multiple backends.
 // ----------------------------------------------------------------------------
 
+/// Zero-allocation ASCII case-insensitive suffix check.
+pub(crate) fn ends_with_ascii_ignore_case(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let xb = suffix.as_bytes();
+    sb.len() >= xb.len() && sb[sb.len() - xb.len()..].eq_ignore_ascii_case(xb)
+}
+
+/// Format `"<s>"` on the stack for exact ASCII JSON string pre-filtering.
+pub(crate) fn quoted_ascii<'a>(s: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    if !s.is_ascii() || s.len() > 62 {
+        return None;
+    }
+    buf[0] = b'"';
+    buf[1..1 + s.len()].copy_from_slice(s.as_bytes());
+    buf[1 + s.len()] = b'"';
+    std::str::from_utf8(&buf[..2 + s.len()]).ok()
+}
+
+/// Zero-DOM, zero-copy iterator over `<script type="application/json">` bodies.
+pub(crate) fn json_scripts(html: &str) -> impl Iterator<Item = &str> {
+    JsonScripts { html, pos: 0 }
+}
+
+struct JsonScripts<'a> {
+    html: &'a str,
+    pos: usize,
+}
+
+impl<'a> Iterator for JsonScripts<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.html.as_bytes();
+        while self.pos < bytes.len() {
+            let rel = self.html[self.pos..].find('<')?;
+            let lt = self.pos + rel;
+            if lt + 7 <= bytes.len()
+                && bytes[lt + 1..lt + 7].eq_ignore_ascii_case(b"script")
+                && bytes
+                    .get(lt + 7)
+                    .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>')
+            {
+                let attr_start = lt + 7;
+                let mut i = attr_start;
+                let mut quote: Option<u8> = None;
+                let mut tag_end = None;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if b == b'>' {
+                        tag_end = Some(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                let tag_end = tag_end?;
+                let body_start = tag_end + 1;
+                let is_json = has_json_type_attr(&bytes[attr_start..tag_end]);
+
+                let mut scan = body_start;
+                let mut close_start = None;
+                let mut next_pos = bytes.len();
+                while let Some(r) = self.html[scan..].find('<') {
+                    let c = scan + r;
+                    if c + 8 <= bytes.len()
+                        && bytes[c + 1..c + 8].eq_ignore_ascii_case(b"/script")
+                        && bytes
+                            .get(c + 8)
+                            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>')
+                    {
+                        close_start = Some(c);
+                        if let Some(gt_rel) = self.html[c + 8..].find('>') {
+                            next_pos = c + 8 + gt_rel + 1;
+                        }
+                        break;
+                    }
+                    scan = c + 1;
+                }
+                self.pos = next_pos;
+                let body_end = close_start?;
+                if is_json {
+                    return Some(&self.html[body_start..body_end]);
+                }
+            } else {
+                self.pos = lt + 1;
+            }
+        }
+        None
+    }
+}
+
+fn has_json_type_attr(attrs: &[u8]) -> bool {
+    let mut i = 0;
+    while i < attrs.len() {
+        while i < attrs.len() && attrs[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < attrs.len() && !attrs[i].is_ascii_whitespace() && attrs[i] != b'=' {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < attrs.len() && attrs[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < attrs.len() && attrs[i] == b'=' {
+            i += 1;
+            while i < attrs.len() && attrs[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < attrs.len() && (attrs[i] == b'"' || attrs[i] == b'\'') {
+                let q = attrs[i];
+                i += 1;
+                let v_start = i;
+                while i < attrs.len() && attrs[i] != q {
+                    i += 1;
+                }
+                let v = &attrs[v_start..i];
+                if i < attrs.len() {
+                    i += 1;
+                }
+                v
+            } else {
+                let v_start = i;
+                while i < attrs.len() && !attrs[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                &attrs[v_start..i]
+            }
+        } else {
+            b""
+        };
+        if name.eq_ignore_ascii_case(b"type") {
+            return value.trim_ascii().eq_ignore_ascii_case(b"application/json");
+        }
+    }
+    false
+}
+
 /// True only when the URL's *host* is a Meta media CDN (`*.cdninstagram.com`,
 /// `*.fbcdn.net`) — these serve both Instagram and Threads media. Parses the
 /// host rather than substring-matching, so a crafted URL like
 /// `https://evil.test/?ref=cdninstagram.com` is rejected (no SSRF).
 pub(crate) fn is_meta_cdn(url: &str) -> bool {
+    if url.len() < 8 || !url.as_bytes()[..4].eq_ignore_ascii_case(b"http") {
+        return false;
+    }
     match Url::parse(url) {
         Ok(u) => {
             matches!(u.scheme(), "http" | "https")
                 && u.host_str().is_some_and(|h| {
-                    let h = h.to_ascii_lowercase();
-                    h == "cdninstagram.com"
-                        || h.ends_with(".cdninstagram.com")
-                        || h == "fbcdn.net"
-                        || h.ends_with(".fbcdn.net")
+                    h.eq_ignore_ascii_case("cdninstagram.com")
+                        || ends_with_ascii_ignore_case(h, ".cdninstagram.com")
+                        || h.eq_ignore_ascii_case("fbcdn.net")
+                        || ends_with_ascii_ignore_case(h, ".fbcdn.net")
                 })
         }
         Err(_) => false,
@@ -288,11 +429,11 @@ pub(crate) fn is_meta_cdn(url: &str) -> bool {
 /// (so an image URL that merely contains a token like `/o1/` isn't mis-sent as
 /// a video, which Telegram would reject).
 pub(crate) fn media_by_ext(url: &str) -> Media {
-    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
-    let is_video = path.ends_with(".mp4")
-        || path.ends_with(".mov")
-        || path.ends_with(".m4v")
-        || path.ends_with(".webm");
+    let path = url.split('?').next().unwrap_or(url);
+    let is_video = ends_with_ascii_ignore_case(path, ".mp4")
+        || ends_with_ascii_ignore_case(path, ".mov")
+        || ends_with_ascii_ignore_case(path, ".m4v")
+        || ends_with_ascii_ignore_case(path, ".webm");
     if is_video {
         Media::video(url)
     } else {
@@ -302,7 +443,19 @@ pub(crate) fn media_by_ext(url: &str) -> Media {
 
 /// De-duplicate media by URL, preserving order.
 pub(crate) fn dedup_media(media: Vec<Media>) -> Vec<Media> {
-    let mut seen = std::collections::HashSet::new();
+    if media.len() <= 1 {
+        return media;
+    }
+    if media.len() <= 16 {
+        let mut out: Vec<Media> = Vec::with_capacity(media.len());
+        for m in media {
+            if !out.iter().any(|existing| existing.url == m.url) {
+                out.push(m);
+            }
+        }
+        return out;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(media.len());
     media
         .into_iter()
         .filter(|m| seen.insert(m.url.clone()))
@@ -393,12 +546,81 @@ fn first_meta_rendition(candidates: Option<&Vec<Value>>) -> Option<String> {
 /// (PLAN §4.1): HTML entities (`&amp;`), JSON unicode escapes (`&`), and
 /// escaped slashes (`\/`). Idempotent for already-clean URLs.
 pub(crate) fn normalize_cdn_url(raw: &str) -> String {
-    html_escape::decode_html_entities(raw)
-        .replace("\\u0026", "&")
-        .replace("\\u002F", "/")
-        .replace("\\/", "/")
-        .trim()
-        .to_string()
+    let trimmed = raw.trim();
+    let has_amp = trimmed.contains('&');
+    let has_slash = trimmed.contains('\\');
+    if !has_amp && !has_slash {
+        return trimmed.to_string();
+    }
+    let decoded: std::borrow::Cow<'_, str> = if has_amp {
+        html_escape::decode_html_entities(trimmed)
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let s = decoded.trim();
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes.get(i..i + 6) == Some(b"\\u0026") {
+                out.push('&');
+                i += 6;
+                continue;
+            }
+            if bytes.get(i..i + 6) == Some(b"\\u002F") {
+                out.push('/');
+                i += 6;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'/') {
+                out.push('/');
+                i += 2;
+                continue;
+            }
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Shared runner for subprocess JSON extractors (`yt-dlp`, `gallery-dl`).
+pub(crate) async fn run_json_tool(
+    name: &str,
+    path: &str,
+    args: &[String],
+    classify_stderr: fn(&str) -> ExtractError,
+) -> Result<Vec<u8>, ExtractError> {
+    let output = match Command::new(path).args(args).output().await {
+        Ok(o) => o,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(ExtractError::Unavailable(format!(
+                "{name} binary not found at '{path}'"
+            )));
+        }
+        Err(e) => return Err(ExtractError::Transient(format!("{name} spawn: {e}"))),
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        tracing::debug!(
+            tool = name,
+            code = output.status.code(),
+            stderr = %truncate_chars(stderr.trim(), 300),
+            "subprocess non-zero exit"
+        );
+        return Err(classify_stderr(&stderr));
+    }
+
+    tracing::debug!(tool = name, stdout_bytes = output.stdout.len(), "subprocess ok");
+    Ok(output.stdout)
 }
 
 /// Truncate to at most `max` *chars* (never bytes — a mid-UTF-8 byte slice
@@ -621,6 +843,41 @@ mod tests {
             media_by_ext("https://x.cdninstagram.com/v/a.webp").kind,
             MediaKind::Image
         );
+    }
+
+    #[test]
+    fn json_scripts_scanner_handles_quotes_case_and_other_types() {
+        let html = r#"
+            <script>var x = 1;</script>
+            <script type="application/ld+json">{"ld":1}</script>
+            <script data-type="application/json">{"ignored":true}</script>
+            <SCRIPT TYPE = 'Application/Json' data-sjs='a>b'>{"first":1}</SCRIPT>
+            <script type=application/json>{"second":2}</script>
+            <script type="application/json">{"third":"</div>"}</script >
+        "#;
+        let scripts: Vec<&str> = json_scripts(html).collect();
+        assert_eq!(
+            scripts,
+            vec![
+                r#"{"first":1}"#,
+                r#"{"second":2}"#,
+                r#"{"third":"</div>"}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn json_scripts_and_ascii_suffix_helpers() {
+        let html = r#"
+            <script type="application/json">{"caption":"<div>&lt;script&gt;</div>"}</script>
+            <script type="application/json">{"code":"SC"}</script>
+        "#;
+        let mut buf = [0u8; 64];
+        let needle = quoted_ascii("SC", &mut buf).unwrap();
+        let hits: Vec<&str> = json_scripts(html).filter(|s| s.contains(needle)).collect();
+        assert_eq!(hits, vec![r#"{"code":"SC"}"#]);
+        assert!(ends_with_ascii_ignore_case("CLIP.MP4", ".mp4"));
+        assert!(!ends_with_ascii_ignore_case("a.jpg", ".mp4"));
     }
 
     /// Mock backend: `Ok(n)` yields a Post with `n` media items; `Err(e)` fails.

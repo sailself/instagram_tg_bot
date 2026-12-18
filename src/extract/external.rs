@@ -13,6 +13,10 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
+static JINA_WALL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("(?i)log in to instagram|see this content").expect("valid jina wall regex")
+});
+
 /// Matches IG CDN media URLs (the `/v/` path excludes static JS/CSS bundles).
 static CDN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"https://[A-Za-z0-9._-]+\.(?:cdninstagram\.com|fbcdn\.net)/v/[^\s"')\]\\]+"#)
@@ -84,9 +88,7 @@ impl ExternalFallback {
         let data = v.get("data").unwrap_or(&v);
         let content = data.get("content").and_then(Value::as_str).unwrap_or(&body);
 
-        let lc = content.to_ascii_lowercase();
-        if content.len() < 200 || lc.contains("log in to instagram") || lc.contains("see this content")
-        {
+        if content.len() < 200 || JINA_WALL_RE.is_match(content) {
             return Err(ExtractError::Blocked);
         }
 
@@ -217,14 +219,19 @@ fn first_str(v: &Value, ptrs: &[&str]) -> Option<String> {
 }
 
 fn percent_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
+                out.push(b as char);
             }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

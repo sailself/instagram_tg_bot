@@ -3,8 +3,8 @@
 mod bot;
 mod config;
 mod dedup;
-mod error;
 mod extract;
+mod ig_share;
 mod media;
 mod metrics;
 mod queue;
@@ -34,11 +34,19 @@ async fn main() -> Result<()> {
     // Shared HTTP client (rustls); per-request UA is overridden where needed.
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
         .user_agent(cfg.user_agent.clone())
         .build()?;
 
     let (threads_http, threads_share_http) =
         threads_http::clients(cfg.threads_cookies_path.as_deref())?;
+    let ig_share_http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
 
     // Telegram API client with a generous request timeout: big media-group
     // sends (server-side URL fetches / multipart uploads) far outlast
@@ -47,6 +55,8 @@ async fn main() -> Result<()> {
     let tg_http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(cfg.tg_send_timeout)
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
         .build()?;
     // Throttled bot (innermost wrap) for built-in rate limiting (PLAN §5).
     let mut bot = teloxide::Bot::with_client(cfg.bot_token.clone(), tg_http);
@@ -55,9 +65,10 @@ async fn main() -> Result<()> {
     }
     let tgbot = bot.throttle(Limits::default());
     preflight(&tgbot).await?;
-    // Subprocess backends: warn now if a configured binary can't run, instead
-    // of discovering it one failed job at a time.
-    extract::report_backend_binaries(&cfg);
+    // Subprocess backends: warn off the startup critical path if a configured
+    // binary can't run, instead of blocking polling on Python startup.
+    let probe_cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || extract::report_backend_binaries(&probe_cfg));
 
     let dedup = dedup::Dedup::new(cfg.cache_ttl);
     let metrics = Arc::new(metrics::Metrics::new());
@@ -76,6 +87,10 @@ async fn main() -> Result<()> {
             instagram: Arc::new(extract::build_ig_chain(&cfg, http.clone())),
             // Stories are login-walled: this chain exists only with cookies.
             instagram_story: extract::build_ig_story_chain(&cfg).map(Arc::new),
+            instagram_share: Arc::new(ig_share::IgShareResolver::with_client(
+                ig_share_http,
+                cfg.embed_user_agent.clone(),
+            )),
             threads: Arc::new(extract::build_threads_chain(&cfg, threads_http)),
             threads_share: Arc::new(threads_share::ThreadsShareResolver::with_client(
                 threads_share_http,

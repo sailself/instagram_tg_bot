@@ -7,13 +7,37 @@
 //! OG) and retries intermittent transient responses.
 
 use super::{
-    collect_meta_media, dedup_media, is_meta_cdn, map_status, normalize_cdn_url, Author,
-    ExtractError, Extractor, Media, Post,
+    collect_meta_media, dedup_media, is_meta_cdn, json_scripts, map_status, normalize_cdn_url,
+    quoted_ascii, Author, ExtractError, Extractor, Media, Post,
 };
 use async_trait::async_trait;
+use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::Value;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static EMBED_WALL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("(?i)log in to instagram|see this content|isn't available|login required")
+        .expect("valid wall regex")
+});
+
+macro_rules! sel {
+    ($css:literal) => {
+        LazyLock::new(|| Selector::parse($css).expect("valid CSS selector"))
+    };
+}
+
+static IMG_SEL: LazyLock<Selector> =
+    sel!("img.EmbeddedMediaImage, .EmbeddedMediaImage img, img[referrerpolicy]");
+static VIDEO_SEL: LazyLock<Selector> = sel!("video, video source");
+static USER_SEL: LazyLock<Selector> = sel!(".UsernameText, .Username, .EmbedUsername");
+static CAPTION_SEL: LazyLock<Selector> = sel!(".Caption, .EmbedCaption");
+static OG_VIDEO_SEL: LazyLock<Selector> =
+    sel!(r#"meta[property="og:video"], meta[property="og:video:secure_url"]"#);
+static OG_IMAGE_SEL: LazyLock<Selector> = sel!(r#"meta[property="og:image"]"#);
+static OG_TITLE_SEL: LazyLock<Selector> = sel!(r#"meta[property="og:title"]"#);
+static OG_DESC_SEL: LazyLock<Selector> = sel!(r#"meta[property="og:description"]"#);
 
 const MAX_ATTEMPTS: u32 = 3;
 
@@ -148,11 +172,13 @@ fn parse_polaris_json(
     html: &str,
     shortcode: &str,
 ) -> Option<(Author, Option<String>, Vec<Media>)> {
-    let doc = Html::parse_document(html);
-    let sel = Selector::parse(r#"script[type="application/json"]"#).ok()?;
-    for script in doc.select(&sel) {
-        let text = script.text().collect::<String>();
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+    let mut buf = [0u8; 64];
+    let needle = quoted_ascii(shortcode, &mut buf).unwrap_or(shortcode);
+    for raw in json_scripts(html) {
+        if !raw.contains(needle) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
         let Some(node) = find_post_node(&value, shortcode) else {
@@ -298,40 +324,40 @@ fn push_single(node: &Value, out: &mut Vec<Media>) {
 
 fn parse_html_shape(doc: &Html) -> (Author, Option<String>, Vec<Media>) {
     let mut media = Vec::new();
-    for src in all_attrs(doc, "img.EmbeddedMediaImage, .EmbeddedMediaImage img, img[referrerpolicy]", "src") {
-        if is_meta_cdn(&src) {
-            media.push(Media::image(normalize_cdn_url(&src)));
+    for src in all_attrs(doc, &IMG_SEL, "src") {
+        if is_meta_cdn(src) {
+            media.push(Media::image(normalize_cdn_url(src)));
         }
     }
-    for src in all_attrs(doc, "video, video source", "src") {
-        if is_meta_cdn(&src) {
-            media.push(Media::video(normalize_cdn_url(&src)));
+    for src in all_attrs(doc, &VIDEO_SEL, "src") {
+        if is_meta_cdn(src) {
+            media.push(Media::video(normalize_cdn_url(src)));
         }
     }
     let author = Author {
-        username: first_text(doc, ".UsernameText, .Username, .EmbedUsername"),
+        username: first_text(doc, &USER_SEL),
         display_name: None,
     };
-    let caption = first_text(doc, ".Caption, .EmbedCaption");
+    let caption = first_text(doc, &CAPTION_SEL);
     (author, caption, media)
 }
 
 fn parse_og_shape(doc: &Html) -> (Author, Option<String>, Vec<Media>) {
     let mut media = Vec::new();
-    let video = first_attr(doc, r#"meta[property="og:video"], meta[property="og:video:secure_url"]"#, "content");
+    let video = first_attr(doc, &OG_VIDEO_SEL, "content");
     if let Some(v) = video.filter(|v| is_meta_cdn(v)) {
-        media.push(Media::video(normalize_cdn_url(&v)));
+        media.push(Media::video(normalize_cdn_url(v)));
     } else {
-        for img in all_attrs(doc, r#"meta[property="og:image"]"#, "content") {
-            if is_meta_cdn(&img) {
-                media.push(Media::image(normalize_cdn_url(&img)));
+        for img in all_attrs(doc, &OG_IMAGE_SEL, "content") {
+            if is_meta_cdn(img) {
+                media.push(Media::image(normalize_cdn_url(img)));
             }
         }
     }
-    let author = first_attr(doc, r#"meta[property="og:title"]"#, "content")
-        .map(|title| Author::from_instagram_title(&title))
+    let author = first_attr(doc, &OG_TITLE_SEL, "content")
+        .map(Author::from_instagram_title)
         .unwrap_or_default();
-    let caption = first_attr(doc, r#"meta[property="og:description"]"#, "content");
+    let caption = first_attr(doc, &OG_DESC_SEL, "content").map(str::to_string);
     (author, caption, media)
 }
 
@@ -340,38 +366,27 @@ fn looks_login_walled(html: &str) -> bool {
     // (regardless of page size — a large login wall must still classify as
     // Blocked, not be retried into a false NotFound). The benign JS-shell lacks
     // these specific user-facing strings, so it falls through to retry.
-    let l = html.to_ascii_lowercase();
-    l.contains("log in to instagram")
-        || l.contains("see this content")
-        || l.contains("isn't available")
-        || l.contains("login required")
+    EMBED_WALL_RE.is_match(html)
 }
 
 // --- small scraper helpers ---
 
-fn first_attr(doc: &Html, css: &str, attr: &str) -> Option<String> {
-    let sel = Selector::parse(css).ok()?;
-    doc.select(&sel)
-        .next()
-        .and_then(|e| e.value().attr(attr))
-        .map(str::to_string)
+fn first_attr<'a>(doc: &'a Html, sel: &Selector, attr: &str) -> Option<&'a str> {
+    doc.select(sel).next().and_then(|e| e.value().attr(attr))
 }
 
-fn first_text(doc: &Html, css: &str) -> Option<String> {
-    let sel = Selector::parse(css).ok()?;
-    let text = doc.select(&sel).next()?.text().collect::<String>();
+fn first_text(doc: &Html, sel: &Selector) -> Option<String> {
+    let text = doc.select(sel).next()?.text().collect::<String>();
     let text = text.trim().to_string();
     (!text.is_empty()).then_some(text)
 }
 
-fn all_attrs(doc: &Html, css: &str, attr: &str) -> Vec<String> {
-    match Selector::parse(css) {
-        Ok(sel) => doc
-            .select(&sel)
-            .filter_map(|e| e.value().attr(attr).map(str::to_string))
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+fn all_attrs<'a, 'b>(
+    doc: &'a Html,
+    sel: &'b Selector,
+    attr: &'b str,
+) -> impl Iterator<Item = &'a str> + use<'a, 'b> {
+    doc.select(sel).filter_map(move |e| e.value().attr(attr))
 }
 
 #[cfg(test)]

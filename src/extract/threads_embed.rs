@@ -10,9 +10,31 @@
 use super::{
     dedup_media, is_meta_cdn, normalize_cdn_url, Author, ExtractError, Extractor, Media, Post,
 };
+use crate::threads_http;
 use crate::urls::profile_username;
 use async_trait::async_trait;
 use scraper::{ElementRef, Html, Selector};
+use std::sync::LazyLock;
+use url::Url;
+
+macro_rules! sel {
+    ($css:literal) => {
+        LazyLock::new(|| Selector::parse($css).expect("valid CSS selector"))
+    };
+}
+
+static OUTER_SEL: LazyLock<Selector> = sel!(".OuterContainer");
+static MEDIA_SEL: LazyLock<Selector> = sel!("img.img, video");
+static SOURCE_SEL: LazyLock<Selector> = sel!("source[src]");
+static VIDEO_SEL: LazyLock<Selector> = sel!("video");
+static SHELL_SEL: LazyLock<Selector> = sel!(
+    ".SoloMediaContainer, .SingleInnerMediaContainer, .CarouselMediaContainer, .MediaContainer"
+);
+static LINK_SEL: LazyLock<Selector> = sel!("a[href]");
+static BODY_SEL: LazyLock<Selector> = sel!(".BodyTextContainer");
+static NAME_LINK_SEL: LazyLock<Selector> = sel!(".NameContainer a[href]");
+static THREADS_BASE_URL: LazyLock<Url> =
+    LazyLock::new(|| Url::parse("https://www.threads.com").expect("valid base URL"));
 
 pub struct ThreadsEmbedScraper {
     http: reqwest::Client,
@@ -29,43 +51,17 @@ impl ThreadsEmbedScraper {
         }
     }
 
+    #[cfg(test)]
     async fn fetch(&self, embed_url: &str) -> Result<String, ExtractError> {
-        let resp = self
-            .http
-            .get(embed_url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(
-                reqwest::header::ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .header("sec-ch-ua", &self.sec_ch_ua)
-            .header("sec-ch-ua-mobile", "?0")
-            .header("sec-ch-ua-platform", "\"Windows\"")
-            // The embed endpoint serves the SSR card to an iframe destination.
-            .header("sec-fetch-dest", "iframe")
-            .header("sec-fetch-mode", "navigate")
-            .header("sec-fetch-site", "cross-site")
-            .send()
-            .await
-            .map_err(|e| ExtractError::Transient(format!("threads embed net: {e}")))?;
-
-        let status = resp.status();
-        if status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .map_err(|e| ExtractError::Transient(format!("threads embed body: {e}")))?;
-            tracing::debug!(
-                status = status.as_u16(),
-                bytes = body.len(),
-                "threads embed fetch ok"
-            );
-            Ok(body)
-        } else {
-            tracing::debug!(status = status.as_u16(), "threads embed fetch non-success");
-            Err(super::threads_status(status.as_u16()))
-        }
+        threads_http::fetch_html(
+            &self.http,
+            embed_url,
+            &self.user_agent,
+            &self.sec_ch_ua,
+            true,
+            "threads embed",
+        )
+        .await
     }
 }
 
@@ -77,21 +73,32 @@ impl Extractor for ThreadsEmbedScraper {
 
     async fn extract(&self, url: &str, _shortcode: &str) -> Result<Post, ExtractError> {
         let embed_url = format!("{}/embed", url.trim_end_matches('/'));
-        let html = self.fetch(&embed_url).await?;
+        let html = threads_http::fetch_html(
+            &self.http,
+            &embed_url,
+            &self.user_agent,
+            &self.sec_ch_ua,
+            true,
+            "threads embed",
+        )
+        .await?;
         parse_response(&html, url)
     }
 }
 
 fn parse_response(html: &str, url: &str) -> Result<Post, ExtractError> {
-    match parse_embed_checked(html, url) {
+    let doc = Html::parse_document(html);
+    match parse_embed_doc(&doc, url) {
         Ok(Some(post)) => return Ok(post),
-        Err(ExtractError::IncompleteMedia(_)) if super::threads_json::looks_login_walled(html) => {
+        Err(ExtractError::IncompleteMedia(_))
+            if super::threads_json::looks_login_walled_with_doc(html, &doc) =>
+        {
             return Err(ExtractError::Restricted);
         }
         Err(error) => return Err(error),
         Ok(None) => {}
     }
-    if super::threads_json::looks_login_walled(html) {
+    if super::threads_json::looks_login_walled_with_doc(html, &doc) {
         return Err(ExtractError::Restricted);
     }
     Err(ExtractError::Unavailable(
@@ -102,34 +109,85 @@ fn parse_response(html: &str, url: &str) -> Result<Post, ExtractError> {
 /// Scope attachments to semantic media containers; link previews are decoration.
 #[cfg(test)]
 fn parse_embed(html: &str, original_url: &str) -> Option<Post> {
-    parse_embed_checked(html, original_url).ok().flatten()
+    let doc = Html::parse_document(html);
+    parse_embed_doc(&doc, original_url).ok().flatten()
 }
 
-fn parse_embed_checked(html: &str, original_url: &str) -> Result<Option<Post>, ExtractError> {
-    let doc = Html::parse_document(html);
+struct AncestorFlags<'a> {
+    excluded_quote: bool,
+    excluded: bool,
+    in_media_container: bool,
+    in_link_attachment: bool,
+    single_inner_container: Option<ElementRef<'a>>,
+}
+
+fn inspect_ancestors<'a>(element: ElementRef<'a>, root: ElementRef<'a>) -> AncestorFlags<'a> {
+    let mut flags = AncestorFlags {
+        excluded_quote: false,
+        excluded: false,
+        in_media_container: false,
+        in_link_attachment: false,
+        single_inner_container: None,
+    };
+    for ancestor in element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .take_while(|e| e.id() != root.id())
+    {
+        for c in ancestor.value().classes() {
+            if c.contains("Quote")
+                || c.contains("Repost")
+                || c.contains("Recommend")
+                || c == "OuterContainer"
+            {
+                flags.excluded_quote = true;
+                flags.excluded = true;
+            } else if c == "AvatarContainer" {
+                flags.excluded = true;
+            } else if c.starts_with("LinkAttachment") {
+                flags.excluded = true;
+                flags.in_link_attachment = true;
+            }
+            if matches!(
+                c,
+                "SoloMediaContainer"
+                    | "SingleInnerMediaContainer"
+                    | "CarouselMediaContainer"
+                    | "MediaContainer"
+            ) {
+                flags.in_media_container = true;
+            }
+            if c == "SingleInnerMediaContainer" && flags.single_inner_container.is_none() {
+                flags.single_inner_container = Some(ancestor);
+            }
+        }
+    }
+    flags
+}
+
+fn parse_embed_doc(doc: &Html, original_url: &str) -> Result<Option<Post>, ExtractError> {
     let root = doc
-        .select(&Selector::parse(".OuterContainer").unwrap())
+        .select(&OUTER_SEL)
         .next()
         .unwrap_or_else(|| doc.root_element());
     let mut media = Vec::new();
     let mut required = super::MediaRequirements::default();
     let mut incomplete = false;
-    let selector = Selector::parse("img.img, video").unwrap();
-    for element in root.select(&selector) {
-        if excluded(element, root) || !in_media_container(element, root) {
+    for element in root.select(&MEDIA_SEL) {
+        let flags = inspect_ancestors(element, root);
+        if flags.excluded || !flags.in_media_container {
             continue;
         }
         if element.value().name() == "video" {
             required.total += 1;
             required.videos += 1;
-            let sources = Selector::parse("source[src]").unwrap();
             let src = element
                 .value()
                 .attr("src")
                 .into_iter()
                 .chain(
                     element
-                        .select(&sources)
+                        .select(&SOURCE_SEL)
                         .filter_map(|s| s.value().attr("src")),
                 )
                 .map(normalize_cdn_url)
@@ -141,16 +199,10 @@ fn parse_embed_checked(html: &str, original_url: &str) -> Result<Option<Post>, E
             }
         } else {
             // A video player's sibling image is its poster, never another attachment.
-            let player = element.ancestors().filter_map(ElementRef::wrap).find(|e| {
-                e.value()
-                    .classes()
-                    .any(|c| c == "SingleInnerMediaContainer")
-            });
-            if player.is_some_and(|p| {
-                p.select(&Selector::parse("video").unwrap())
-                    .next()
-                    .is_some()
-            }) {
+            if flags
+                .single_inner_container
+                .is_some_and(|p| p.select(&VIDEO_SEL).next().is_some())
+            {
                 continue;
             }
             required.total += 1;
@@ -169,28 +221,18 @@ fn parse_embed_checked(html: &str, original_url: &str) -> Result<Option<Post>, E
     }
     // A semantic attachment shell with no recognized image/player is evidence of
     // missing media, including lazy placeholders and markup drift.
-    let shells = Selector::parse(
-        ".SoloMediaContainer, .SingleInnerMediaContainer, .CarouselMediaContainer, .MediaContainer",
-    )
-    .unwrap();
-    for shell in root.select(&shells) {
-        if excluded(shell, root) || shell.select(&shells).next().is_some() {
+    for shell in root.select(&SHELL_SEL) {
+        if inspect_ancestors(shell, root).excluded || shell.select(&SHELL_SEL).next().is_some() {
             continue;
         }
-        if shell.select(&selector).next().is_none() {
+        if shell.select(&MEDIA_SEL).next().is_none() {
             required.total += 1;
             incomplete = true;
         }
     }
-    for link in root.select(&Selector::parse("a[href]").unwrap()) {
-        if excluded_quote(link, root) {
-            continue;
-        }
-        let is_card = link
-            .ancestors()
-            .filter_map(ElementRef::wrap)
-            .any(|e| e.value().classes().any(|c| c.starts_with("LinkAttachment")));
-        if is_card {
+    for link in root.select(&LINK_SEL) {
+        let flags = inspect_ancestors(link, root);
+        if !flags.excluded_quote && flags.in_link_attachment {
             if let Some(card) =
                 instagram_attachment_requirements(link.value().attr("href").unwrap_or_default())
             {
@@ -208,12 +250,12 @@ fn parse_embed_checked(html: &str, original_url: &str) -> Result<Option<Post>, E
     }
     let media = dedup_media(media);
     let caption = root
-        .select(&Selector::parse(".BodyTextContainer").unwrap())
-        .find(|e| !excluded_quote(*e, root))
+        .select(&BODY_SEL)
+        .find(|e| !inspect_ancestors(*e, root).excluded_quote)
         .and_then(content_text);
     let author = root
-        .select(&Selector::parse(".NameContainer a[href]").unwrap())
-        .filter(|e| !excluded_quote(*e, root))
+        .select(&NAME_LINK_SEL)
+        .filter(|e| !inspect_ancestors(*e, root).excluded_quote)
         .find_map(|e| {
             let username = profile_name(e.value().attr("href")?)?;
             let display_name = content_text(e)
@@ -235,63 +277,9 @@ fn parse_embed_checked(html: &str, original_url: &str) -> Result<Option<Post>, E
     }))
 }
 
-fn excluded_quote(element: ElementRef<'_>, root: ElementRef<'_>) -> bool {
-    element
-        .ancestors()
-        .filter_map(ElementRef::wrap)
-        .take_while(|e| e.id() != root.id())
-        .any(|e| {
-            e.value().classes().any(|c| {
-                c.contains("Quote")
-                    || c.contains("Repost")
-                    || c.contains("Recommend")
-                    || c == "OuterContainer"
-            })
-        })
-}
-
-fn excluded(element: ElementRef<'_>, root: ElementRef<'_>) -> bool {
-    excluded_quote(element, root)
-        || element
-            .ancestors()
-            .filter_map(ElementRef::wrap)
-            .take_while(|e| e.id() != root.id())
-            .any(|e| {
-                e.value()
-                    .classes()
-                    .any(|c| c == "AvatarContainer" || c.starts_with("LinkAttachment"))
-            })
-}
-
-fn in_media_container(element: ElementRef<'_>, root: ElementRef<'_>) -> bool {
-    element
-        .ancestors()
-        .filter_map(ElementRef::wrap)
-        .take_while(|e| e.id() != root.id())
-        .any(|e| {
-            e.value().classes().any(|c| {
-                matches!(
-                    c,
-                    "SoloMediaContainer"
-                        | "SingleInnerMediaContainer"
-                        | "CarouselMediaContainer"
-                        | "MediaContainer"
-                )
-            })
-        })
-}
-
 fn profile_name(href: &str) -> Option<String> {
-    let url = url::Url::parse("https://www.threads.com")
-        .ok()?
-        .join(href)
-        .ok()?;
-    if url.scheme() != "https"
-        || !matches!(
-            url.host_str()?,
-            "threads.com" | "www.threads.com" | "threads.net" | "www.threads.net"
-        )
-    {
+    let url = THREADS_BASE_URL.join(href).ok()?;
+    if url.scheme() != "https" || !url.host_str().is_some_and(threads_http::is_threads_host) {
         return None;
     }
     let name = url.path().trim_matches('/').strip_prefix('@')?;
@@ -314,11 +302,13 @@ pub(super) fn instagram_attachment_requirements(href: &str) -> Option<super::Med
     {
         return None;
     }
-    let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
-    if parts.len() != 2
-        || !matches!(parts[0], "p" | "reel" | "tv")
-        || parts[1].is_empty()
-        || !parts[1]
+    let mut parts = url.path().trim_matches('/').split('/');
+    let kind = parts.next()?;
+    let code = parts.next()?;
+    if parts.next().is_some()
+        || !matches!(kind, "p" | "reel" | "tv")
+        || code.is_empty()
+        || !code
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
     {
@@ -326,7 +316,7 @@ pub(super) fn instagram_attachment_requirements(href: &str) -> Option<super::Med
     }
     Some(super::MediaRequirements {
         total: 1,
-        videos: usize::from(parts[0] != "p"),
+        videos: usize::from(kind != "p"),
         images: 0,
     })
 }

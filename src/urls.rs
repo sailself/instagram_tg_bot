@@ -85,6 +85,10 @@ pub enum LinkTarget {
         share_url: String,
         token: String,
     },
+    InstagramShare {
+        share_url: String,
+        token: String,
+    },
     /// An Instagram story item (`id` = the numeric story media id) or a
     /// highlight collection (`id` = `highlight-<id>`). Distinct namespace from
     /// post shortcodes: digits are valid shortcode characters too.
@@ -99,6 +103,7 @@ impl LinkTarget {
         match self {
             Self::Post { canonical_url, .. } => canonical_url,
             Self::ThreadsShare { share_url, .. } => share_url,
+            Self::InstagramShare { share_url, .. } => share_url,
             Self::Story { canonical_url, .. } => canonical_url,
         }
     }
@@ -107,6 +112,7 @@ impl LinkTarget {
         match self {
             Self::Post { shortcode, .. } => shortcode,
             Self::ThreadsShare { token, .. } => token,
+            Self::InstagramShare { token, .. } => token,
             Self::Story { id, .. } => id,
         }
     }
@@ -115,24 +121,18 @@ impl LinkTarget {
         match self {
             Self::Post { shortcode, .. } => platform.dedup_key(shortcode),
             Self::ThreadsShare { token, .. } => format!("th-share:{token}"),
+            Self::InstagramShare { token, .. } => format!("ig-share:{token}"),
             Self::Story { id, .. } => format!("ig-story:{id}"),
         }
     }
 
-    fn same_identity(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
-            (
-                Self::Post { shortcode: left, .. },
-                Self::Post { shortcode: right, .. }
-            ) | (
-                Self::ThreadsShare { token: left, .. },
-                Self::ThreadsShare { token: right, .. }
-            ) | (
-                Self::Story { id: left, .. },
-                Self::Story { id: right, .. }
-            ) if left == right
-        )
+    fn kind_tag(&self) -> u8 {
+        match self {
+            Self::Post { .. } => 0,
+            Self::ThreadsShare { .. } => 1,
+            Self::Story { .. } => 2,
+            Self::InstagramShare { .. } => 3,
+        }
     }
 }
 
@@ -153,7 +153,7 @@ impl DetectedLink {
 /// `username/` segment, capturing the shortcode. Trailing query/path is ignored.
 static IG_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)https?://(?:www\.|m\.)?(?:instagram\.com|instagr\.am)/(?:[A-Za-z0-9_.]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)",
+        r"(?i)https?://(?:www\.|m\.)?(?:instagram\.com|instagr\.am)/(?:([A-Za-z0-9_.]+)/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)",
     )
     .expect("valid IG url regex")
 });
@@ -185,96 +185,146 @@ static IG_STORY_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid IG story url regex")
 });
 
+/// Matches Instagram share aliases `/share/<TOKEN>` or `/share/(p|reel|reels|tv)/<TOKEN>`.
+static IG_SHARE_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)https?://(?:www\.|m\.)?(?:instagram\.com|instagr\.am)/share/(?:(p|reel|reels|tv)/)?([A-Za-z0-9_-]+)",
+    )
+    .expect("valid IG share url regex")
+});
+
+static IG_HINT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)instagr").expect("valid IG hint regex"));
+static STORY_HINT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)/stories/").expect("valid story hint regex"));
+static THREADS_HINT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)threads\.").expect("valid Threads hint regex"));
+static SHARE_HINT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)/share/").expect("valid share hint regex"));
+
+fn already_seen(out: &[DetectedLink], platform: Platform, kind_tag: u8, id: &str) -> bool {
+    out.iter()
+        .any(|l| l.platform == platform && l.target.kind_tag() == kind_tag && l.target.id() == id)
+}
+
 /// Find all Instagram + Threads post links in a blob of text, de-duplicated by
 /// (platform, shortcode) — first occurrence wins. The handler feeds this the
 /// message text plus any entity URLs (PLAN §5).
 pub fn find_links(text: &str) -> Vec<DetectedLink> {
-    let mut out: Vec<DetectedLink> = Vec::new();
-    let mut push = |link: DetectedLink| {
-        if link.target.id().is_empty() {
-            return;
-        }
-        if out
-            .iter()
-            .any(|l| l.platform == link.platform && l.target.same_identity(&link.target))
-        {
-            return;
-        }
-        out.push(link);
-    };
+    if !text.contains("://") {
+        return Vec::new();
+    }
+    let has_ig = IG_HINT_RE.is_match(text);
+    let has_threads = THREADS_HINT_RE.is_match(text);
+    if !has_ig && !has_threads {
+        return Vec::new();
+    }
 
-    for caps in IG_URL_RE.captures_iter(text) {
-        let shortcode = caps
-            .get(1)
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_default();
-        push(DetectedLink {
-            platform: Platform::Instagram,
-            target: LinkTarget::Post {
-                canonical_url: post_url(&shortcode),
-                shortcode,
-            },
-        });
-    }
-    for caps in IG_STORY_URL_RE.captures_iter(text) {
-        let Some(full_match) = caps.get(0) else {
-            continue;
-        };
-        // `123abc` is not a story id — require a path/query/end boundary.
-        if !has_token_boundary(text, full_match.end()) {
-            continue;
-        }
-        let user = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
-        let id = caps.get(2).map(|m| m.as_str()).unwrap_or_default();
-        let target = if user.eq_ignore_ascii_case("highlights") {
-            LinkTarget::Story {
-                canonical_url: highlight_url(id),
-                id: format!("highlight-{id}"),
+    let mut out: Vec<DetectedLink> = Vec::new();
+    if has_ig {
+        for caps in IG_URL_RE.captures_iter(text) {
+            if caps
+                .get(1)
+                .is_some_and(|u| u.as_str().eq_ignore_ascii_case("share"))
+            {
+                continue;
             }
-        } else {
-            LinkTarget::Story {
-                canonical_url: story_url(user, id),
-                id: id.to_string(),
+            let Some(sc) = caps.get(2).map(|m| m.as_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !already_seen(&out, Platform::Instagram, 0, sc) {
+                out.push(DetectedLink {
+                    platform: Platform::Instagram,
+                    target: LinkTarget::Post {
+                        canonical_url: post_url(sc),
+                        shortcode: sc.to_string(),
+                    },
+                });
             }
-        };
-        push(DetectedLink {
-            platform: Platform::Instagram,
-            target,
-        });
-    }
-    for caps in THREADS_POST_URL_RE.captures_iter(text) {
-        let user = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
-        let shortcode = caps
-            .get(2)
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_default();
-        push(DetectedLink {
-            platform: Platform::Threads,
-            target: LinkTarget::Post {
-                canonical_url: threads_post_url(user, &shortcode),
-                shortcode,
-            },
-        });
-    }
-    for caps in THREADS_SHARE_URL_RE.captures_iter(text) {
-        let Some(full_match) = caps.get(0) else {
-            continue;
-        };
-        if !has_token_boundary(text, full_match.end()) {
-            continue;
         }
-        let domain = caps.get(1).map(|m| m.as_str()).unwrap_or("com");
-        let token = caps
-            .get(2)
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_default();
-        push(DetectedLink {
-            platform: Platform::Threads,
-            target: LinkTarget::ThreadsShare {
-                share_url: threads_share_url(domain, &token),
-                token,
-            },
-        });
+        if STORY_HINT_RE.is_match(text) {
+            for caps in IG_STORY_URL_RE.captures_iter(text) {
+                let Some(m) = caps.get(0).filter(|m| has_token_boundary(text, m.end())) else {
+                    continue;
+                };
+                let _ = m;
+                let user = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+                let raw_id = caps.get(2).map(|m| m.as_str()).unwrap_or_default();
+                if raw_id.is_empty() {
+                    continue;
+                }
+                let is_hl = user.eq_ignore_ascii_case("highlights");
+                let id = if is_hl { format!("highlight-{raw_id}") } else { raw_id.to_string() };
+                if !already_seen(&out, Platform::Instagram, 2, &id) {
+                    let canonical_url = if is_hl { highlight_url(raw_id) } else { story_url(user, raw_id) };
+                    out.push(DetectedLink {
+                        platform: Platform::Instagram,
+                        target: LinkTarget::Story { canonical_url, id },
+                    });
+                }
+            }
+        }
+        if SHARE_HINT_RE.is_match(text) {
+            for caps in IG_SHARE_URL_RE.captures_iter(text) {
+                if !caps.get(0).is_some_and(|m| has_token_boundary(text, m.end())) {
+                    continue;
+                }
+                let subpath = caps.get(1).map(|m| m.as_str());
+                let Some(token) = caps.get(2).map(|m| m.as_str()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if subpath.is_none() && is_reserved_ig_share_token(token) {
+                    continue;
+                }
+                if !already_seen(&out, Platform::Instagram, 3, token) {
+                    out.push(DetectedLink {
+                        platform: Platform::Instagram,
+                        target: LinkTarget::InstagramShare {
+                            share_url: ig_share_url(subpath, token),
+                            token: token.to_string(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    if has_threads {
+        for caps in THREADS_POST_URL_RE.captures_iter(text) {
+            let user = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+            let Some(sc) = caps.get(2).map(|m| m.as_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !already_seen(&out, Platform::Threads, 0, sc) {
+                out.push(DetectedLink {
+                    platform: Platform::Threads,
+                    target: LinkTarget::Post {
+                        canonical_url: threads_post_url(user, sc),
+                        shortcode: sc.to_string(),
+                    },
+                });
+            }
+        }
+        if SHARE_HINT_RE.is_match(text) {
+            for caps in THREADS_SHARE_URL_RE.captures_iter(text) {
+                if !caps.get(0).is_some_and(|m| has_token_boundary(text, m.end())) {
+                    continue;
+                }
+                let domain = caps.get(1).map(|m| m.as_str()).unwrap_or("com");
+                let Some(token) = caps.get(2).map(|m| m.as_str()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !already_seen(&out, Platform::Threads, 1, token) {
+                    out.push(DetectedLink {
+                        platform: Platform::Threads,
+                        target: LinkTarget::ThreadsShare {
+                            share_url: threads_share_url(domain, token),
+                            token: token.to_string(),
+                        },
+                    });
+                }
+            }
+        }
     }
     out
 }
@@ -286,6 +336,28 @@ fn has_token_boundary(text: &str, match_end: usize) -> bool {
     text.get(match_end..)
         .and_then(|tail| tail.chars().next())
         .is_none_or(|next| next.is_whitespace() || matches!(next, '/' | '?' | '#'))
+}
+
+pub(crate) fn is_reserved_ig_share_token(token: &str) -> bool {
+    token.eq_ignore_ascii_case("p")
+        || token.eq_ignore_ascii_case("reel")
+        || token.eq_ignore_ascii_case("reels")
+        || token.eq_ignore_ascii_case("tv")
+        || token.eq_ignore_ascii_case("stories")
+        || token.eq_ignore_ascii_case("highlights")
+        || token.eq_ignore_ascii_case("share")
+}
+
+/// Normalized Instagram share URL (always includes a trailing slash to avoid
+/// Instagram's extra trailing-slash redirect hop).
+pub fn ig_share_url(subpath: Option<&str>, token: &str) -> String {
+    match subpath {
+        Some(kind) => format!(
+            "https://www.instagram.com/share/{}/{token}/",
+            kind.to_ascii_lowercase()
+        ),
+        None => format!("https://www.instagram.com/share/{token}/"),
+    }
 }
 
 /// Canonical Instagram post URL — fetched by the embed scraper (with a crawler
@@ -607,5 +679,61 @@ mod story_tests {
             highlight_url("456"),
             "https://www.instagram.com/stories/highlights/456/"
         );
+    }
+
+    #[test]
+    fn ig_share_alias_is_detected() {
+        let links = find_links("see https://www.instagram.com/share/FcybFpiAI nice");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].platform, Platform::Instagram);
+        assert_eq!(
+            links[0].target,
+            LinkTarget::InstagramShare {
+                share_url: "https://www.instagram.com/share/FcybFpiAI/".into(),
+                token: "FcybFpiAI".into(),
+            }
+        );
+        assert_eq!(links[0].dedup_key(), "ig-share:FcybFpiAI");
+    }
+
+    #[test]
+    fn ig_share_typed_subpath_is_detected() {
+        let links = find_links("https://www.instagram.com/share/reel/BA123/?igsh=x");
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].target,
+            LinkTarget::InstagramShare {
+                share_url: "https://www.instagram.com/share/reel/BA123/".into(),
+                token: "BA123".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn ig_share_strips_query_and_dedups_by_token() {
+        let links = find_links(
+            "https://instagr.am/share/SAME https://m.instagram.com/share/SAME/?x=1",
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].dedup_key(), "ig-share:SAME");
+    }
+
+    #[test]
+    fn ig_share_ignores_missing_token_and_reserved_paths() {
+        assert!(find_links("https://www.instagram.com/share/").is_empty());
+        assert!(find_links("https://www.instagram.com/share/p/").is_empty());
+        assert!(find_links("https://www.instagram.com/share/reel/").is_empty());
+        assert!(find_links("https://www.instagram.com/share/BAD.token").is_empty());
+        assert!(find_links("https://example.com/share/ABC").is_empty());
+    }
+
+    #[test]
+    fn ig_share_and_post_with_same_id_have_distinct_ingress_keys() {
+        let links = find_links(
+            "https://www.instagram.com/p/SAME/ https://www.instagram.com/share/SAME/",
+        );
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].dedup_key(), "ig:SAME");
+        assert_eq!(links[1].dedup_key(), "ig-share:SAME");
     }
 }

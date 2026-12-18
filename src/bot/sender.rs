@@ -19,13 +19,16 @@ use crate::extract::{Author, Media, MediaKind, Post};
 use crate::media::{download_capped, temp_filename, DownloadError};
 use crate::queue::{Job, Sharer};
 use crate::urls::{profile_username, Platform};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use teloxide::prelude::*;
 use teloxide::types::{
     ChatAction, ChatId, InputFile, InputMedia, InputMediaPhoto, InputMediaVideo,
     LinkPreviewOptions, MessageEntity, ReplyParameters,
 };
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use url::Url;
 
 const CAPTION_LIMIT: usize = 1024; // UTF-16 code units
@@ -33,6 +36,7 @@ const TEXT_LIMIT: usize = 4096; // UTF-16 code units
 const MAX_ALBUM: usize = 10; // Telegram media-group max
 const BYLINE_LABEL_LIMIT: usize = 128; // UTF-16 units, to leave room for the post body
 const LINK_LABEL: &str = "this";
+const DOWNLOAD_CONCURRENCY: usize = 3;
 
 #[derive(Default)]
 pub(crate) struct ReplyText {
@@ -87,7 +91,11 @@ pub async fn deliver(
     // One caption per album chunk: long text continues across the chunks'
     // captions instead of being dropped after the first message.
     let captions = compose_captions(&post, job)?;
-    send_album(bot, http, cfg, job, &post.media, &captions).await?;
+    let empty_caption = ReplyText::default();
+    for (i, chunk) in post.media.chunks(MAX_ALBUM).enumerate() {
+        let cap = captions.get(i).unwrap_or(&empty_caption);
+        send_chunk(bot, http, cfg, job, chunk, cap).await?;
+    }
     tracing::debug!(media = n, elapsed_ms = started.elapsed().as_millis() as u64, "delivered");
     Ok(())
 }
@@ -101,7 +109,10 @@ async fn send_one(
     caption: &ReplyText,
 ) -> anyhow::Result<()> {
     // 1) Opportunistic URL send (zero disk).
-    match send_with_retry(|| try_single_url(bot, job, m, caption)).await {
+    let url = Url::parse(&m.url)?;
+    match send_with_retry(|| send_single(bot, job, m.kind, InputFile::url(url.clone()), caption))
+        .await
+    {
         Ok(()) => return Ok(()),
         // May have landed on Telegram's side — re-sending via the download
         // route could deliver the media twice. Surface the failure instead.
@@ -116,7 +127,9 @@ async fn send_one(
         .tempdir_in(&cfg.temp_dir)?;
     let dest = tmp.path().join(temp_filename(&job.shortcode, 0, m.kind));
     match download_capped(http, &m.url, &dest, cfg.max_upload_bytes, &cfg.user_agent).await {
-        Ok(()) => send_with_retry(|| upload_local(bot, job, m.kind, &dest, caption)).await,
+        Ok(()) => {
+            send_with_retry(|| send_single(bot, job, m.kind, InputFile::file(&dest), caption)).await
+        }
         // 3) Too big / failed → link + note.
         Err(DownloadError::TooBig) => {
             let mb = cfg.max_upload_bytes / (1024 * 1024);
@@ -135,42 +148,14 @@ async fn send_one(
     }
 }
 
-/// Send a single photo/video by its CDN URL (Telegram fetches it server-side).
-async fn try_single_url(
-    bot: &TgBot,
-    job: &Job,
-    m: &Media,
-    caption: &ReplyText,
-) -> anyhow::Result<()> {
-    let u = Url::parse(&m.url)?;
-    match m.kind {
-        MediaKind::Image => {
-            bot.send_photo(job.chat_id, InputFile::url(u))
-                .caption(caption.text.as_str())
-                .caption_entities(caption.entities.iter().cloned())
-                .reply_parameters(rp(job))
-                .await?;
-        }
-        MediaKind::Video => {
-            bot.send_video(job.chat_id, InputFile::url(u))
-                .caption(caption.text.as_str())
-                .caption_entities(caption.entities.iter().cloned())
-                .reply_parameters(rp(job))
-                .await?;
-        }
-    }
-    Ok(())
-}
-
-/// Upload an already-downloaded local file as a single photo/video.
-async fn upload_local(
+/// Send a single photo/video (`InputFile::url` or `InputFile::file`).
+async fn send_single(
     bot: &TgBot,
     job: &Job,
     kind: MediaKind,
-    path: &Path,
+    file: InputFile,
     caption: &ReplyText,
 ) -> anyhow::Result<()> {
-    let file = InputFile::file(path);
     match kind {
         MediaKind::Image => {
             bot.send_photo(job.chat_id, file)
@@ -190,25 +175,6 @@ async fn upload_local(
     Ok(())
 }
 
-/// Send a carousel as successive media groups of up to 10 items each. Chunk
-/// `i` carries `captions[i]` (long text continues across the chunks); chunks
-/// past the last caption go uncaptioned.
-async fn send_album(
-    bot: &TgBot,
-    http: &reqwest::Client,
-    cfg: &Config,
-    job: &Job,
-    media: &[Media],
-    captions: &[ReplyText],
-) -> anyhow::Result<()> {
-    let empty_caption = ReplyText::default();
-    for (i, chunk) in media.chunks(MAX_ALBUM).enumerate() {
-        let cap = captions.get(i).unwrap_or(&empty_caption);
-        send_chunk(bot, http, cfg, job, chunk, cap).await?;
-    }
-    Ok(())
-}
-
 async fn send_chunk(
     bot: &TgBot,
     http: &reqwest::Client,
@@ -223,7 +189,20 @@ async fn send_chunk(
     }
 
     // 1) Try the chunk by URL.
-    match send_with_retry(|| try_album_urls(bot, job, items, caption)).await {
+    let urls: Vec<(MediaKind, Url)> = items
+        .iter()
+        .map(|m| Url::parse(&m.url).map(|u| (m.kind, u)))
+        .collect::<Result<_, _>>()?;
+    match send_with_retry(|| {
+        send_group(
+            bot,
+            job,
+            urls.iter().map(|(k, u)| (*k, InputFile::url(u.clone()))),
+            caption,
+        )
+    })
+    .await
+    {
         Ok(()) => return Ok(()),
         // May have landed on Telegram's side (it server-fetches all the URLs
         // before answering, which can outlast the client timeout) — the
@@ -233,24 +212,55 @@ async fn send_chunk(
         Err(e) => tracing::info!(error = %e, "album URL send rejected; downloading and re-uploading instead"),
     }
 
-    // 2) Download each item (skip failures / oversize), then upload.
+    // 2) Download each item concurrently with a bounded semaphore (skip failures / oversize), then upload.
     let tmp = tempfile::Builder::new()
         .prefix("igbot")
         .tempdir_in(&cfg.temp_dir)?;
-    let mut locals: Vec<(MediaKind, PathBuf)> = Vec::new();
+    let sem = Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY));
+    let mut set = JoinSet::new();
     for (i, m) in items.iter().enumerate() {
-        let dest = tmp.path().join(temp_filename(&job.shortcode, i, m.kind));
-        match download_capped(http, &m.url, &dest, cfg.max_upload_bytes, &cfg.user_agent).await {
-            Ok(()) => locals.push((m.kind, dest)),
-            Err(e) => tracing::warn!(idx = i, error = ?e, "skipping album item"),
+        let sem = sem.clone();
+        let http = http.clone();
+        let url = m.url.clone();
+        let kind = m.kind;
+        let dest = tmp.path().join(temp_filename(&job.shortcode, i, kind));
+        let max_bytes = cfg.max_upload_bytes;
+        let ua = cfg.user_agent.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let res = download_capped(&http, &url, &dest, max_bytes, &ua).await;
+            (i, kind, dest, res)
+        });
+    }
+
+    let mut locals: Vec<(usize, MediaKind, PathBuf)> = Vec::with_capacity(items.len());
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((i, kind, dest, Ok(()))) => locals.push((i, kind, dest)),
+            Ok((i, _, _, Err(e))) => tracing::warn!(idx = i, error = ?e, "skipping album item"),
+            Err(e) => tracing::warn!(error = %e, "album download task failed"),
         }
     }
+    locals.sort_unstable_by_key(|(i, _, _)| *i);
 
     match locals.len() {
         0 => reply_media_notice(bot, job, caption, "⚠️ Couldn't fetch the media.").await,
         // Exactly one survivor can't form a group — send it as a single.
-        1 => send_with_retry(|| upload_local(bot, job, locals[0].0, &locals[0].1, caption)).await,
-        _ => send_with_retry(|| try_album_files(bot, job, &locals, caption)).await,
+        1 => {
+            let (_, kind, path) = &locals[0];
+            send_with_retry(|| send_single(bot, job, *kind, InputFile::file(path), caption)).await
+        }
+        _ => {
+            send_with_retry(|| {
+                send_group(
+                    bot,
+                    job,
+                    locals.iter().map(|(_, k, p)| (*k, InputFile::file(p))),
+                    caption,
+                )
+            })
+            .await
+        }
     }
 }
 
@@ -298,34 +308,17 @@ fn may_have_landed(e: &anyhow::Error) -> bool {
     )
 }
 
-async fn try_album_urls(
+async fn send_group(
     bot: &TgBot,
     job: &Job,
-    items: &[Media],
+    items: impl IntoIterator<Item = (MediaKind, InputFile)>,
     caption: &ReplyText,
 ) -> anyhow::Result<()> {
-    let mut group: Vec<InputMedia> = Vec::with_capacity(items.len());
-    for (i, m) in items.iter().enumerate() {
-        let file = InputFile::url(Url::parse(&m.url)?);
-        group.push(build_input_media(m.kind, file, (i == 0).then_some(caption)));
-    }
-    bot.send_media_group(job.chat_id, group)
-        .reply_parameters(rp(job))
-        .await?;
-    Ok(())
-}
-
-async fn try_album_files(
-    bot: &TgBot,
-    job: &Job,
-    locals: &[(MediaKind, PathBuf)],
-    caption: &ReplyText,
-) -> anyhow::Result<()> {
-    let mut group: Vec<InputMedia> = Vec::with_capacity(locals.len());
-    for (i, (kind, path)) in locals.iter().enumerate() {
-        let file = InputFile::file(path);
-        group.push(build_input_media(*kind, file, (i == 0).then_some(caption)));
-    }
+    let group: Vec<InputMedia> = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, (kind, file))| build_input_media(kind, file, (i == 0).then_some(caption)))
+        .collect();
     bot.send_media_group(job.chat_id, group)
         .reply_parameters(rp(job))
         .await?;
@@ -526,7 +519,13 @@ fn author_byline(
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(|name| name.replace(['\r', '\n'], " "))
+        .map(|name| {
+            if name.contains(['\r', '\n']) {
+                name.replace(['\r', '\n'], " ")
+            } else {
+                name.to_owned()
+            }
+        })
         .or_else(|| username.map(|username| format!("@{username}")));
     let Some(mut label) = label else {
         return (String::new(), None);
@@ -549,7 +548,32 @@ fn author_byline(
 
 /// Length in UTF-16 code units (how Telegram counts).
 fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len();
+    }
     s.chars().map(char::len_utf16).sum()
+}
+
+/// Early-exit UTF-16 length check (`utf16_len(s) > max`), avoiding full scans
+/// when `s` is obviously short or obviously long.
+fn utf16_exceeds(s: &str, max: usize) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    if s.len() > max.saturating_mul(3) {
+        return true;
+    }
+    if s.is_ascii() {
+        return s.len() > max;
+    }
+    let mut total = 0usize;
+    for c in s.chars() {
+        total += c.len_utf16();
+        if total > max {
+            return true;
+        }
+    }
+    false
 }
 
 /// The continuation marker between flowed pieces (1 UTF-16 unit).
@@ -565,11 +589,12 @@ fn split_flow(text: &str, max: usize) -> Vec<String> {
     let mut rest = text.trim();
     loop {
         let lead = if out.is_empty() { "" } else { FLOW_MARK };
-        if utf16_len(rest) + utf16_len(lead) <= max {
+        let lead_len = usize::from(!out.is_empty()); // FLOW_MARK is 1 UTF-16 unit
+        if !utf16_exceeds(rest, max.saturating_sub(lead_len)) {
             out.push(format!("{lead}{rest}"));
             return out;
         }
-        let budget = max.saturating_sub(utf16_len(lead) + utf16_len(FLOW_MARK));
+        let budget = max.saturating_sub(lead_len + 1);
         let mut cut = word_boundary_cut(rest, budget);
         if cut == 0 {
             // Pathological budget below one char — take a char anyway so the

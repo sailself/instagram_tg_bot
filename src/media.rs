@@ -5,7 +5,7 @@
 use crate::extract::MediaKind;
 use reqwest::Client;
 use std::path::Path;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 
 #[derive(Debug)]
 pub enum DownloadError {
@@ -38,9 +38,10 @@ pub async fn download_capped(
         }
     }
 
-    let mut file = tokio::fs::File::create(dest)
+    let file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| DownloadError::Failed(e.to_string()))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut written: u64 = 0;
     let mut resp = resp;
     while let Some(chunk) = resp
@@ -50,15 +51,17 @@ pub async fn download_capped(
     {
         written += chunk.len() as u64;
         if written > max_bytes {
-            drop(file);
+            drop(writer);
             let _ = tokio::fs::remove_file(dest).await;
             return Err(DownloadError::TooBig);
         }
-        file.write_all(&chunk)
+        writer
+            .write_all(&chunk)
             .await
             .map_err(|e| DownloadError::Failed(e.to_string()))?;
     }
-    file.flush()
+    writer
+        .flush()
         .await
         .map_err(|e| DownloadError::Failed(e.to_string()))?;
     tracing::debug!(bytes = written, elapsed_ms = started.elapsed().as_millis() as u64, "downloaded");

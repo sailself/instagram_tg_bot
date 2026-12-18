@@ -2,11 +2,9 @@
 //! upstream-maintained. Weak on pure-image posts — that's why embed leads and
 //! gallery-dl (cookies) backstops images.
 
-use super::{truncate_chars, Author, ExtractError, Extractor, Media, Post};
+use super::{run_json_tool, Author, ExtractError, Extractor, Media, Post};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::io::ErrorKind;
-use tokio::process::Command;
 
 pub struct YtDlpExtractor {
     path: String,
@@ -57,32 +55,8 @@ impl Extractor for YtDlpExtractor {
     }
 
     async fn extract(&self, url: &str, _shortcode: &str) -> Result<Post, ExtractError> {
-        let mut cmd = Command::new(&self.path);
-        cmd.args(self.args(url));
-
-        let output = match cmd.output().await {
-            Ok(o) => o,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(ExtractError::Unavailable(format!(
-                    "yt-dlp binary not found at '{}'",
-                    self.path
-                )));
-            }
-            Err(e) => return Err(ExtractError::Transient(format!("yt-dlp spawn: {e}"))),
-        };
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-            tracing::debug!(
-                code = output.status.code(),
-                stderr = %truncate_chars(stderr.trim(), 300),
-                "yt-dlp non-zero exit"
-            );
-            return Err(classify_stderr(&stderr));
-        }
-
-        tracing::debug!(stdout_bytes = output.stdout.len(), "yt-dlp ok");
-        interpret_stdout(&output.stdout, url)
+        let stdout = run_json_tool("yt-dlp", &self.path, &self.args(url), classify_stderr).await?;
+        interpret_stdout(&stdout, url)
     }
 }
 

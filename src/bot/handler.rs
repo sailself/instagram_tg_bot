@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::dedup::Dedup;
 use crate::queue::{QueuedJob, Sharer};
 use crate::urls::{self, DetectedLink, LinkTarget, Platform};
+use std::borrow::Cow;
 use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::{Me, MessageEntityKind, ReplyParameters, UserId};
@@ -34,6 +35,9 @@ pub async fn on_message(
     }
 
     let haystack = collect_text(&msg);
+    if haystack.is_empty() {
+        return Ok(());
+    }
     let links = urls::find_links(&haystack);
     if links.is_empty() {
         return Ok(());
@@ -56,7 +60,7 @@ pub async fn on_message(
             continue;
         }
         let dedup_key = link.dedup_key();
-        if dedup.seen_or_claim(&dedup_key).await {
+        if dedup.seen_or_claim(&dedup_key) {
             tracing::debug!(key = %dedup_key, "duplicate within TTL, skipping");
             continue;
         }
@@ -78,7 +82,7 @@ pub async fn on_message(
             Ok(()) => {}
             // Couldn't enqueue → release the claim so the suggested retry works.
             Err(TrySendError::Full(job)) => {
-                dedup.forget(&job.dedup_key()).await;
+                dedup.forget(&job.dedup_key());
                 let _ = bot
                     .send_message(
                         msg.chat.id,
@@ -88,7 +92,7 @@ pub async fn on_message(
                     .await;
             }
             Err(TrySendError::Closed(job)) => {
-                dedup.forget(&job.dedup_key()).await;
+                dedup.forget(&job.dedup_key());
                 tracing::error!("job channel closed; worker is gone");
             }
         }
@@ -141,8 +145,18 @@ fn link_enabled(cfg: &Config, link: &DetectedLink) -> bool {
 }
 
 /// Gather scannable text: message text, caption, and any `text_link` entity
-/// targets (plain `url` entities are already in the literal text).
-fn collect_text(msg: &Message) -> String {
+/// targets (plain `url` entities are already in the literal text). Zero
+/// allocation on ordinary text-only messages without `text_link` entities.
+fn collect_text(msg: &Message) -> Cow<'_, str> {
+    let has_text_links = [msg.entities(), msg.caption_entities()]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| matches!(e.kind, MessageEntityKind::TextLink { .. }));
+    if msg.caption().is_none() && !has_text_links {
+        return Cow::Borrowed(msg.text().unwrap_or(""));
+    }
+
     let mut out = String::new();
     if let Some(t) = msg.text() {
         out.push_str(t);
@@ -163,7 +177,7 @@ fn collect_text(msg: &Message) -> String {
             }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]

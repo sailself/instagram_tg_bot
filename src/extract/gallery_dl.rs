@@ -19,6 +19,20 @@ impl GalleryDlExtractor {
     pub fn new(path: String, cookies: String) -> Self {
         Self { path, cookies }
     }
+
+    fn args(&self, url: &str) -> [String; 8] {
+        [
+            "-j".into(),
+            "--cookies".into(),
+            self.cookies.clone(),
+            "--sleep-request".into(),
+            "2.0".into(),
+            // DASH output uses a synthetic ytdl: URL. Telegram needs a direct CDN file.
+            "-o".into(),
+            "extractor.instagram.videos=merged".into(),
+            url.into(),
+        ]
+    }
 }
 
 #[async_trait]
@@ -28,14 +42,7 @@ impl Extractor for GalleryDlExtractor {
     }
 
     async fn extract(&self, url: &str, _shortcode: &str) -> Result<Post, ExtractError> {
-        let args = [
-            "-j".to_string(),
-            "--cookies".to_string(),
-            self.cookies.clone(),
-            "--sleep-request".to_string(),
-            "2.0".to_string(),
-            url.to_string(),
-        ];
+        let args = self.args(url);
         let stdout = run_json_tool("gallery-dl", &self.path, &args, classify_stderr).await?;
         let value: Value = serde_json::from_slice(&stdout)
             .map_err(|e| ExtractError::Transient(format!("gallery-dl json: {e}")))?;
@@ -118,6 +125,13 @@ fn parse(v: &Value, original_url: &str) -> Option<Post> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_direct_video_urls_for_instagram() {
+        let extractor = GalleryDlExtractor::new("gallery-dl".into(), "cookies.txt".into());
+        let args = extractor.args("https://www.instagram.com/stories/example/123/");
+        assert!(args.windows(2).any(|pair| pair == ["-o", "extractor.instagram.videos=merged"]));
+    }
 
     #[test]
     fn parses_carousel_tuples() {
